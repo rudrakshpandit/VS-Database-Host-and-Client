@@ -457,6 +457,63 @@ fn get_launch_pdf_path() -> Option<String> {
 }
 
 #[tauri::command]
+fn open_vs_pdf(path: Option<String>) -> Result<bool, String> {
+    let mut candidates: Vec<std::path::PathBuf> = vec![
+        std::path::PathBuf::from("vs-pdf.exe"),
+        std::path::PathBuf::from("pdfcraft.exe"),
+    ];
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("vs-pdf.exe"));
+            candidates.push(dir.join("pdfcraft.exe"));
+            candidates.push(dir.join("VS PDF").join("vs-pdf.exe"));
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("VS PDF").join("target").join("release").join("pdfcraft.exe"));
+                candidates.push(parent.join("VS PDF").join("target").join("debug").join("pdfcraft.exe"));
+            }
+        }
+    }
+
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let p = std::path::PathBuf::from(local_app_data).join("Programs").join("VS PDF");
+        candidates.push(p.join("vs-pdf.exe"));
+        candidates.push(p.join("pdfcraft.exe"));
+    }
+
+    candidates.push(std::path::PathBuf::from(r"C:\Program Files\VS PDF\vs-pdf.exe"));
+    candidates.push(std::path::PathBuf::from(r"C:\Program Files\VS PDF\pdfcraft.exe"));
+    candidates.push(std::path::PathBuf::from(r"C:\Program Files (x86)\VS PDF\vs-pdf.exe"));
+
+    for c in &candidates {
+        if c.is_file() {
+            let mut cmd = std::process::Command::new(c);
+            if let Some(ref p) = path {
+                cmd.arg(p);
+            }
+            if cmd.spawn().is_ok() {
+                eprintln!("[VS PDF] Launched: {:?}", c);
+                return Ok(true);
+            }
+        }
+    }
+
+    if let Some(ref p) = path {
+        if std::path::Path::new(p).exists() {
+            #[cfg(windows)]
+            {
+                let _ = std::process::Command::new("cmd")
+                    .args(["/c", "start", "", p])
+                    .spawn();
+                return Ok(true);
+            }
+        }
+    }
+
+    Err("VS PDF binary not found".to_string())
+}
+
+#[tauri::command]
 fn get_app_mode() -> String {
     if is_client_mode_active() {
         "client".to_string()
@@ -696,6 +753,7 @@ pub fn run() {
         start_drag,
         get_python_health,
         get_launch_pdf_path,
+        open_vs_pdf,
         get_desktop_handshake_token,
         get_app_mode,
         is_client_mode,

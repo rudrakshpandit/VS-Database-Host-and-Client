@@ -4,6 +4,7 @@ import os
 # Allow OAuth over HTTP during LOCAL DEVELOPMENT only.
 # Remove this line when deploying with HTTPS.
 os.environ["OAUTHLIB_INSECURE_TRANSPORT"] = "1"
+os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
 import base64
 import csv
 import ctypes
@@ -33,7 +34,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import urllib.request
-from urllib.parse import parse_qs, urlparse, unquote
+from urllib.parse import parse_qs, urlparse, unquote, urlunparse
 from xml.etree import ElementTree as ET
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
@@ -172,8 +173,217 @@ ai_engine = _LazyAIEngineProxy(DB_PATH)
 
 from automation_db import init_automation_tables
 from automation_engine import AutomationEngine
+import invoice_document_store
+from invoice_upload_engine import BulkInvoiceEngine
+from vertical_bs_engine import VerticalBalanceSheetEngine
 init_automation_tables(DB_PATH)
 automation_engine = AutomationEngine.get_instance(DB_PATH)
+invoice_engine = BulkInvoiceEngine(DB_PATH, automation_engine.tally_client)
+vertical_bs_engine = VerticalBalanceSheetEngine(automation_engine.tally_client, Path(DB_PATH).parent / "automation_exports")
+_vbs_cache: dict = {}
+_vbs_cache_lock = threading.Lock()
+_VBS_CACHE_MAX = 16
+_VBS_CACHE_TTL = 300.0
+
+
+def _vbs_cache_get(key: str):
+    now_ts = time.time()
+    with _vbs_cache_lock:
+        entry = _vbs_cache.get(key)
+        if not entry:
+            return None
+        ts, val = entry
+        if (now_ts - ts) > _VBS_CACHE_TTL:
+            _vbs_cache.pop(key, None)
+            return None
+        return val
+
+
+def _vbs_cache_set(key: str, val: dict):
+    now_ts = time.time()
+    with _vbs_cache_lock:
+        # Evict expired entries first, then oldest if still at capacity
+        expired = [k for k, (ts, _) in _vbs_cache.items() if (now_ts - ts) > _VBS_CACHE_TTL]
+        for k in expired:
+            _vbs_cache.pop(k, None)
+        while len(_vbs_cache) >= _VBS_CACHE_MAX:
+            oldest_key = min(_vbs_cache.items(), key=lambda item: item[1][0])[0]
+            _vbs_cache.pop(oldest_key, None)
+        _vbs_cache[key] = (now_ts, val)
+
+
+def _ui_invoice_to_engine_updates(inv_obj: dict) -> dict:
+    """Normalizes UI invoice payload into BulkInvoiceEngine.update_invoice() updates without clobbering missing totals."""
+    m_raw = str(inv_obj.get("mode") or inv_obj.get("invoice_mode") or "Item")
+    mode_norm = "Accounting" if "accounting" in m_raw.lower() else "Item"
+    # Prefer UI-edited 'items' array when present (fallback to 'line_items') so stale mirrored arrays cannot overwrite edits
+    if isinstance(inv_obj.get("items"), list):
+        src_items = inv_obj.get("items") or []
+    elif isinstance(inv_obj.get("line_items"), list):
+        src_items = inv_obj.get("line_items") or []
+    else:
+        src_items = []
+    eng_items = []
+    for it in src_items:
+        eng_items.append({
+            "description": it.get("description") or it.get("name") or "",
+            "hsn_sac": it.get("hsn_sac") or it.get("hsn") or "",
+            "qty": it.get("qty", 1),
+            "unit": it.get("unit", "Nos"),
+            "rate": it.get("rate", 0),
+            "discount_amount": it.get("discount_amount", 0),
+            "taxable_value": it.get("taxable_value") if it.get("taxable_value") is not None else it.get("taxable", 0),
+            "gst_rate": it.get("gst_rate", 0),
+            "cgst": it.get("cgst", 0),
+            "sgst": it.get("sgst", 0),
+            "igst": it.get("igst", 0),
+            "cess": it.get("cess", 0),
+            "mapped_stock_item": it.get("mapped_stock_item", ""),
+            "mapped_ledger": it.get("mapped_ledger", ""),
+            "stock_item_exists": bool(it.get("stock_item_exists", False)),
+            "confidence": it.get("confidence", 0.85),
+            "uncertain_fields": list(it.get("uncertain_fields") or []),
+        })
+    upd = {
+        "invoice_mode": mode_norm,
+        "invoice_no": inv_obj.get("invoice_no", ""),
+        "invoice_date": inv_obj.get("invoice_date", ""),
+        "reference_no": inv_obj.get("reference_no", ""),
+        "po_number": inv_obj.get("po_number", ""),
+        "party_name": inv_obj.get("party_name", ""),
+        "party_gstin": inv_obj.get("party_gstin", ""),
+        "supplier_gstin": inv_obj.get("supplier_gstin", ""),
+        "buyer_gstin": inv_obj.get("buyer_gstin", ""),
+        "party_pan": inv_obj.get("party_pan", ""),
+        "party_address": inv_obj.get("party_address", ""),
+        "party_state": inv_obj.get("party_state", ""),
+        "place_of_supply": inv_obj.get("place_of_supply", ""),
+        "reverse_charge": bool(inv_obj.get("reverse_charge", False)),
+        "mapped_party_ledger": inv_obj.get("party_ledger") if inv_obj.get("party_ledger") is not None else inv_obj.get("mapped_party_ledger", ""),
+        "mapped_voucher_type": inv_obj.get("voucher_type") or inv_obj.get("mapped_voucher_type", ""),
+        "round_off": inv_obj.get("round_off", 0),
+        "amount_in_words": inv_obj.get("amount_in_words", ""),
+        "narration": inv_obj.get("narration", ""),
+        "line_items": eng_items,
+    }
+    if inv_obj.get("bill_type") or inv_obj.get("direction"):
+        raw_dir = str(inv_obj.get("bill_type") or inv_obj.get("direction") or "").strip().lower()
+        if raw_dir in ("purchase", "sales"):
+            upd["direction"] = "Sales" if raw_dir == "sales" else "Purchase"
+    if isinstance(inv_obj.get("charges"), list):
+        upd["charges"] = inv_obj.get("charges")
+    if inv_obj.get("review_status") in ("pending", "approved", "skipped", "needs_review"):
+        upd["review_status"] = inv_obj.get("review_status")
+    for opt_k in ("override_mismatch", "review_note", "review_action"):
+        if inv_obj.get(opt_k) is not None:
+            upd[opt_k] = inv_obj.get(opt_k)
+    for tot_key in ("grand_total", "taxable_total", "cgst_total", "sgst_total", "igst_total", "cess_total", "discount_total"):
+        if inv_obj.get(tot_key) is not None:
+            upd[tot_key] = inv_obj[tot_key]
+    if isinstance(inv_obj.get("ledgers"), list):
+        upd["ledgers"] = inv_obj["ledgers"]
+    return upd
+
+
+def _engine_invoice_to_ui(inv: dict, default_bill_type: str = "Purchase", default_mode: str = "Item") -> dict:
+    """Shapes an internal BulkInvoiceEngine record into the unified UI response schema."""
+    raw_items = inv.get("line_items") or []
+    ui_items = []
+    for it in raw_items:
+        ui_items.append({
+            "name": it.get("description", ""),
+            "description": it.get("description", ""),
+            "hsn": it.get("hsn_sac", ""),
+            "hsn_sac": it.get("hsn_sac", ""),
+            "qty": it.get("qty", 1),
+            "unit": it.get("unit", "Nos"),
+            "rate": it.get("rate", 0),
+            "discount_amount": it.get("discount_amount", 0),
+            "taxable": it.get("taxable_value", 0),
+            "taxable_value": it.get("taxable_value", 0),
+            "gst_rate": it.get("gst_rate", 0),
+            "cgst": it.get("cgst", 0),
+            "sgst": it.get("sgst", 0),
+            "igst": it.get("igst", 0),
+            "cess": it.get("cess", 0),
+            "mapped_stock_item": it.get("mapped_stock_item", ""),
+            "mapped_ledger": it.get("mapped_ledger", ""),
+            "stock_item_exists": bool(it.get("stock_item_exists", False)),
+            "stock_match_confidence": it.get("stock_match_confidence", 0.0),
+            "stock_match_reason": it.get("stock_match_reason", ""),
+            "stock_candidates": it.get("stock_candidates", []),
+            "confidence": it.get("confidence", 0.85),
+            "uncertain_fields": it.get("uncertain_fields", []),
+        })
+    inv_mode = inv.get("invoice_mode", default_mode)
+    return {
+        "id": inv.get("invoice_id"),
+        "invoice_id": inv.get("invoice_id"),
+        "batch_id": inv.get("batch_id", ""),
+        "doc_id": inv.get("doc_id", ""),
+        "source_pages": inv.get("source_pages") or [1],
+        "invoice_seq": inv.get("invoice_seq", 1),
+        "filename": inv.get("source_filename", ""),
+        "source_filename": inv.get("source_filename", ""),
+        "file_format": inv.get("file_format"),
+        "bill_type": inv.get("direction", default_bill_type),
+        "direction": inv.get("direction", default_bill_type),
+        "mode": "Accounting Invoice" if inv_mode == "Accounting" else "Item Invoice",
+        "invoice_mode": inv_mode,
+        "invoice_no": inv.get("invoice_no", ""),
+        "invoice_date": inv.get("invoice_date", ""),
+        "reference_no": inv.get("reference_no", ""),
+        "po_number": inv.get("po_number", ""),
+        "party_name": inv.get("party_name", ""),
+        "party_gstin": inv.get("party_gstin", ""),
+        "supplier_gstin": inv.get("supplier_gstin", ""),
+        "buyer_gstin": inv.get("buyer_gstin", ""),
+        "party_pan": inv.get("party_pan", ""),
+        "party_address": inv.get("party_address", ""),
+        "party_state": inv.get("party_state", ""),
+        "place_of_supply": inv.get("place_of_supply", ""),
+        "reverse_charge": bool(inv.get("reverse_charge", False)),
+        "party_ledger": inv.get("mapped_party_ledger", ""),
+        "mapped_party_ledger": inv.get("mapped_party_ledger", ""),
+        "voucher_type": inv.get("mapped_voucher_type", default_bill_type),
+        "mapped_voucher_type": inv.get("mapped_voucher_type", default_bill_type),
+        "mapped_tax_mode": inv.get("mapped_tax_mode", "NONE"),
+        "taxable_total": inv.get("taxable_total", 0),
+        "cgst_total": inv.get("cgst_total", 0),
+        "sgst_total": inv.get("sgst_total", 0),
+        "igst_total": inv.get("igst_total", 0),
+        "cess_total": inv.get("cess_total", 0),
+        "discount_total": inv.get("discount_total", 0),
+        "charges": inv.get("charges") or [],
+        "round_off": inv.get("round_off", 0),
+        "grand_total": inv.get("grand_total", 0),
+        "amount_in_words": inv.get("amount_in_words", ""),
+        "paid_amount": inv.get("paid_amount", 0),
+        "balance_due": inv.get("balance_due", 0),
+        "narration": inv.get("narration", ""),
+        "confidence": inv.get("confidence", 0.0),
+        "handwriting_detected": bool(inv.get("handwriting_detected", False)),
+        "uncertain_fields": inv.get("uncertain_fields") or [],
+        "items": ui_items,
+        "ledgers": inv.get("ledgers", []),
+        "validation_errors": inv.get("validation_errors", []),
+        "original_extracted": inv.get("original_extracted") or {},
+        "recalculated": inv.get("recalculated") or {},
+        "user_overrides": inv.get("user_overrides") or {},
+        "field_status": inv.get("field_status") or {},
+        "audit_history": inv.get("audit_history") or [],
+        "suggested_parties": inv.get("suggested_parties") or [],
+        "matching_meta": inv.get("matching_meta") or {},
+        "review_status": inv.get("review_status", "pending"),
+        "reviewed_by": inv.get("reviewed_by", ""),
+        "reviewed_at": inv.get("reviewed_at", ""),
+        "extraction_source": inv.get("extraction_source", "ocr_ai"),
+        "extraction_status": inv.get("extraction_status", "ok"),
+        "post_status": inv.get("posting_status", "pending"),
+        "posting_status": inv.get("posting_status", "pending"),
+        "post_error": inv.get("tally_error", ""),
+        "tally_error": inv.get("tally_error", ""),
+    }
 
 import concurrent.futures
 
@@ -232,6 +442,256 @@ def _bg_generate_chat_title(job_id: str, cid: str, prompt: str, asst_text: str):
             con.commit()
 
 ai_job_queue = AIJobQueue(max_workers=3)
+_INVOICE_JOB_LOCK = threading.Lock()
+_INVOICE_JOB_RESULTS: dict = {}
+
+MOBILE_CAPTURE_TTL_SECONDS = 1800
+MOBILE_CAPTURE_MAX_FILES = invoice_document_store.MAX_BATCH_FILES
+MOBILE_CAPTURE_MAX_FILE_BYTES = invoice_document_store.MAX_INVOICE_FILE_BYTES
+_MOBILE_CAPTURE_LOCK = threading.RLock()
+_MOBILE_CAPTURE_SESSIONS: dict[str, dict] = {}
+_CAPTURE_MIME_TO_EXT = {
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+    "application/pdf": "pdf",
+}
+
+
+def _prune_expired_mobile_capture_sessions(now_ts: float | None = None) -> int:
+    """Removes expired mobile capture sessions from memory and returns count pruned."""
+    cutoff = time.time() if now_ts is None else float(now_ts)
+    with _MOBILE_CAPTURE_LOCK:
+        expired = [
+            tok for tok, sess in _MOBILE_CAPTURE_SESSIONS.items()
+            if float(sess.get("expires_at") or 0) <= cutoff
+        ]
+        for tok in expired:
+            _MOBILE_CAPTURE_SESSIONS.pop(tok, None)
+        return len(expired)
+
+
+def _get_valid_mobile_capture_session(token: str) -> dict | None:
+    """Returns active non-expired mobile capture session for token, or None."""
+    tok = str(token or "").strip()
+    if not tok:
+        return None
+    now_ts = time.time()
+    with _MOBILE_CAPTURE_LOCK:
+        _prune_expired_mobile_capture_sessions(now_ts)
+        sess = _MOBILE_CAPTURE_SESSIONS.get(tok)
+        if not sess or float(sess.get("expires_at") or 0) <= now_ts:
+            return None
+        return sess
+
+
+def _create_mobile_capture_session(
+    owner_user_id: str,
+    company_name: str,
+    bill_type: str = "Purchase",
+    default_mode: str = "Item",
+    ttl_seconds: int = MOBILE_CAPTURE_TTL_SECONDS,
+) -> dict:
+    """Creates and registers a new TTL-scoped mobile camera capture session."""
+    now_ts = time.time()
+    token = secrets.token_urlsafe(24)
+    raw_mode = str(default_mode or "Item")
+    sess = {
+        "token": token,
+        "owner_user_id": str(owner_user_id or ""),
+        "company_name": str(company_name or "").strip(),
+        "bill_type": str(bill_type or "Purchase").strip() or "Purchase",
+        "default_mode": "Accounting" if "accounting" in raw_mode.lower() else "Item",
+        "created_at": now_ts,
+        "expires_at": now_ts + int(ttl_seconds),
+        "files": {},
+        "order": [],
+    }
+    with _MOBILE_CAPTURE_LOCK:
+        _prune_expired_mobile_capture_sessions(now_ts)
+        _MOBILE_CAPTURE_SESSIONS[token] = sess
+    return sess
+
+
+def _serialize_mobile_capture_session(sess: dict) -> dict:
+    """Serializes capture session metadata without raw file bytes."""
+    now_ts = time.time()
+    with _MOBILE_CAPTURE_LOCK:
+        files_meta = []
+        files_map = sess.get("files") or {}
+        for fid in list(sess.get("order") or []):
+            f = files_map.get(fid)
+            if not f:
+                continue
+            files_meta.append({
+                "file_id": f["file_id"],
+                "filename": f["filename"],
+                "size": f["size"],
+                "mime_type": f["mime_type"],
+                "created_at": f["created_at"],
+            })
+        return {
+            "ok": True,
+            "token": sess["token"],
+            "company_name": sess["company_name"],
+            "bill_type": sess["bill_type"],
+            "default_mode": sess["default_mode"],
+            "expires_at": sess["expires_at"],
+            "seconds_remaining": max(0, int(float(sess["expires_at"]) - now_ts)),
+            "files": files_meta,
+        }
+
+
+def _add_mobile_capture_file(
+    token: str,
+    filename: str,
+    raw_bytes: bytes,
+    mime_type: str = "",
+) -> tuple[bool, dict, int]:
+    """Validates magic bytes/limits and stores a captured file in the active session."""
+    safe_fname = invoice_document_store.sanitize_filename(filename or "capture.jpg")
+    ext = Path(safe_fname).suffix.lower().lstrip(".")
+    clean_mime = str(mime_type or "").split(";")[0].strip().lower()
+    if not ext and clean_mime in _CAPTURE_MIME_TO_EXT:
+        ext = _CAPTURE_MIME_TO_EXT[clean_mime]
+        safe_fname = invoice_document_store.sanitize_filename(f"{safe_fname}.{ext}")
+
+    if len(raw_bytes) > MOBILE_CAPTURE_MAX_FILE_BYTES:
+        return False, {"ok": False, "error": f"File '{safe_fname}' exceeds 50 MB size limit."}, 400
+
+    ok_magic, err_magic = invoice_document_store.validate_file_magic(ext, raw_bytes)
+    if not ok_magic:
+        return False, {"ok": False, "error": err_magic}, 400
+
+    resolved_mime = invoice_document_store.SUPPORTED_MIME_BY_EXT.get(
+        ext, clean_mime or "application/octet-stream"
+    )
+    with _MOBILE_CAPTURE_LOCK:
+        sess = _get_valid_mobile_capture_session(token)
+        if not sess:
+            return (
+                False,
+                {"ok": False, "error": "Capture session expired or not found.", "error_code": "capture_session_expired"},
+                404,
+            )
+        if len(sess["files"]) >= MOBILE_CAPTURE_MAX_FILES:
+            return (
+                False,
+                {"ok": False, "error": f"Maximum {MOBILE_CAPTURE_MAX_FILES} files per capture session reached."},
+                400,
+            )
+        file_id = f"cap_{uuid.uuid4().hex[:12]}"
+        sess["files"][file_id] = {
+            "file_id": file_id,
+            "filename": safe_fname,
+            "size": len(raw_bytes),
+            "mime_type": resolved_mime,
+            "bytes": raw_bytes,
+            "created_at": time.time(),
+        }
+        sess["order"].append(file_id)
+        total_files = len(sess["files"])
+
+    return (
+        True,
+        {
+            "ok": True,
+            "file_id": file_id,
+            "filename": safe_fname,
+            "size": len(raw_bytes),
+            "mime_type": resolved_mime,
+            "total_files": total_files,
+        },
+        200,
+    )
+
+
+def _remove_mobile_capture_file(token: str, file_id: str) -> tuple[bool, dict, int]:
+    """Removes a captured file from an active mobile capture session."""
+    fid = str(file_id or "").strip()
+    if not fid:
+        return False, {"ok": False, "error": "file_id is required."}, 400
+    with _MOBILE_CAPTURE_LOCK:
+        sess = _get_valid_mobile_capture_session(token)
+        if not sess:
+            return (
+                False,
+                {"ok": False, "error": "Capture session expired or not found.", "error_code": "capture_session_expired"},
+                404,
+            )
+        if fid not in sess["files"]:
+            return False, {"ok": False, "error": "Captured file not found."}, 404
+        sess["files"].pop(fid, None)
+        sess["order"] = [x for x in sess["order"] if x != fid]
+        total_files = len(sess["files"])
+    return True, {"ok": True, "removed_file_id": fid, "total_files": total_files}, 200
+
+
+def _pop_mobile_capture_files(token: str) -> tuple[bool, list[dict], str]:
+    """Consumes all captured files from an active session and removes the session to prevent duplicate ingestion."""
+    with _MOBILE_CAPTURE_LOCK:
+        sess = _get_valid_mobile_capture_session(token)
+        if not sess:
+            return False, [], "Capture session expired or not found."
+        files_map = sess.get("files") or {}
+        out = [
+            {"filename": files_map[fid]["filename"], "bytes": files_map[fid]["bytes"]}
+            for fid in list(sess.get("order") or [])
+            if fid in files_map
+        ]
+        if out:
+            sess["files"].clear()
+            sess["order"].clear()
+            _MOBILE_CAPTURE_SESSIONS.pop(sess["token"], None)
+        return True, out, ""
+
+
+def _is_scoped_mobile_capture_allowed(method: str, path: str, capture_token: str, is_local: bool) -> bool:
+    """Enforces strict scoped capture-token allowlist on private LAN clients only."""
+    if not is_local:
+        return False
+    m = (method or "").upper()
+    tok = str(capture_token or "").strip()
+
+    if m == "POST" and path in (
+        "/api/automation/invoices/capture-upload",
+        "/api/automation/invoices/capture-remove",
+    ):
+        return bool(tok and _get_valid_mobile_capture_session(tok) is not None)
+
+    if m == "GET" and path.startswith("/api/automation/invoices/capture-sessions/"):
+        rest = path[len("/api/automation/invoices/capture-sessions/"):]
+        parts = rest.split("/")
+        # Allow ONLY exact <token> status or <token>/thumb/<file_id> GETs
+        if len(parts) == 1 and parts[0]:
+            path_tok = unquote(parts[0]).strip()
+        elif len(parts) == 3 and parts[0] and parts[1] == "thumb" and parts[2]:
+            path_tok = unquote(parts[0]).strip()
+        else:
+            return False
+        if not path_tok:
+            return False
+        if tok and not hmac.compare_digest(tok, path_tok):
+            return False
+        return _get_valid_mobile_capture_session(tok or path_tok) is not None
+
+    return False
+
+def _check_invoice_belongs_and_editable(inv_id: str, batch_id: str, allow_posted: bool = False):
+    """Verifies invoice belongs to batch_id and is not posted unless allow_posted=True."""
+    with db() as con:
+        row = con.execute(
+            "SELECT batch_id, posting_status FROM automation_invoices WHERE invoice_id = ?",
+            (inv_id,),
+        ).fetchone()
+    if not row:
+        return False, f"Invoice not found: {inv_id}"
+    if row["batch_id"] != batch_id:
+        return False, f"Invoice '{inv_id}' does not belong to batch '{batch_id}'."
+    if not allow_posted and str(row["posting_status"] or "").lower() == "posted":
+        return False, f"Invoice '{inv_id}' is already posted to Tally and is locked."
+    return True, None
 
 HOST_MODE = "--host-mode" in sys.argv or "--host" in sys.argv or os.environ.get("VS_HOST_MODE") in ("1", "true", "True")
 
@@ -245,7 +705,7 @@ def _resolve_port():
         return int(sys.argv[1])
     if "PORT" in os.environ and os.environ["PORT"].isdigit():
         return int(os.environ["PORT"])
-    return 8768 if HOST_MODE else 8767
+    return 8768
 
 PORT = _resolve_port()
 
@@ -280,8 +740,25 @@ try:
 except ImportError:
     Flow = None
 
-_AUX_OAUTH_SERVER = None
+_AUX_OAUTH_SERVERS: list[ThreadingHTTPServer] = []
+_AUX_OAUTH_PORT: int | None = None
 _AUX_OAUTH_LOCK = threading.Lock()
+
+
+class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def _normalize_google_callback_uri(uri: str) -> str:
+    """Ensures a redirect URI ends with /api/google/callback."""
+    parsed = urlparse(uri.strip())
+    path = parsed.path.rstrip("/")
+    if not path.endswith("/api/google/callback"):
+        path = f"{path}/api/google/callback"
+    return urlunparse((parsed.scheme, parsed.netloc, path, parsed.params, parsed.query, parsed.fragment))
+
 
 def get_effective_google_redirect_uri() -> str:
     """Finds the authorized redirect URI registered in credentials JSON or localhost:{PORT}."""
@@ -290,8 +767,9 @@ def get_effective_google_redirect_uri() -> str:
         return default_uri
     try:
         raw = json.loads(GOOGLE_CLIENT_FILE.read_text(encoding="utf-8"))
+        is_installed = "installed" in raw and "web" not in raw
         cfg = raw.get("web") or raw.get("installed") or {}
-        registered = cfg.get("redirect_uris", [])
+        registered = cfg.get("redirect_uris") or []
         if not registered:
             return default_uri
         if default_uri in registered:
@@ -301,29 +779,60 @@ def get_effective_google_redirect_uri() -> str:
             return ip_uri
         for r_uri in registered:
             if "/api/google/callback" in r_uri:
-                return r_uri
-        return registered[0]
+                return _normalize_google_callback_uri(r_uri)
+        first_uri = registered[0]
+        parsed = urlparse(first_uri.strip())
+        # Desktop ("installed") OAuth JSONs typically list "http://localhost" without a port;
+        # Google accepts any loopback port for installed clients, so bind directly to PORT.
+        if is_installed and parsed.port is None and parsed.hostname in ("localhost", "127.0.0.1", "::1"):
+            host = "[::1]" if parsed.hostname == "::1" else parsed.hostname
+            return f"{parsed.scheme or 'http'}://{host}:{PORT}/api/google/callback"
+        return _normalize_google_callback_uri(first_uri)
     except Exception:
         return default_uri
 
+
 def ensure_oauth_callback_bridge(target_port: int):
-    """Ensures an auxiliary HTTP listener is active on target_port to capture Google OAuth callbacks."""
-    global _AUX_OAUTH_SERVER
-    if not target_port or target_port == PORT:
-        return
+    """Ensures dual-stack (IPv4 + IPv6) auxiliary HTTP listeners are active on target_port for OAuth callbacks."""
+    global _AUX_OAUTH_SERVERS, _AUX_OAUTH_PORT
     with _AUX_OAUTH_LOCK:
-        if _AUX_OAUTH_SERVER is not None:
+        if _AUX_OAUTH_SERVERS and _AUX_OAUTH_PORT == target_port and target_port and target_port != PORT:
             return
-        try:
-            ThreadingHTTPServer.allow_reuse_address = True
-            server = ThreadingHTTPServer(("127.0.0.1", target_port), Handler)
-            server.daemon_threads = True
-            _AUX_OAUTH_SERVER = server
-            threading.Thread(target=server.serve_forever, daemon=True, name="OAuthCallbackBridge").start()
-            logging.info("Started Google OAuth auxiliary callback listener on port %s", target_port)
+        if _AUX_OAUTH_SERVERS:
+            for old_srv in _AUX_OAUTH_SERVERS:
+                try:
+                    old_srv.shutdown()
+                    old_srv.server_close()
+                except Exception as exc:
+                    logging.warning("Error closing stale OAuth callback listener on port %s: %s", _AUX_OAUTH_PORT, exc)
+            _AUX_OAUTH_SERVERS = []
+            _AUX_OAUTH_PORT = None
+        if not target_port or target_port == PORT:
+            return
+
+        bound_servers: list[ThreadingHTTPServer] = []
+        for label, server_cls, bind_host in (
+            ("IPv4", ThreadingHTTPServer, "127.0.0.1"),
+            ("IPv6", _IPv6ThreadingHTTPServer, "::1"),
+        ):
+            try:
+                server_cls.allow_reuse_address = True
+                srv = server_cls((bind_host, target_port), Handler)
+                srv.daemon_threads = True
+                bound_servers.append(srv)
+                threading.Thread(
+                    target=srv.serve_forever,
+                    daemon=True,
+                    name=f"OAuthCallbackBridge-{label}-{target_port}",
+                ).start()
+            except Exception as exc:
+                logging.warning("Could not bind %s auxiliary OAuth listener on [%s]:%s: %s", label, bind_host, target_port, exc)
+
+        if bound_servers:
+            _AUX_OAUTH_SERVERS = bound_servers
+            _AUX_OAUTH_PORT = target_port
+            logging.info("Started Google OAuth auxiliary callback listener(s) on port %s (%d socket(s))", target_port, len(bound_servers))
             print(f"Started Google OAuth auxiliary callback bridge on port {target_port}")
-        except Exception as exc:
-            logging.warning("Could not bind auxiliary OAuth listener on port %s: %s", target_port, exc)
 
 GOOGLE_REDIRECT_URI = f"http://localhost:{PORT}/api/google/callback"
 HINDI_FONT = "NirmalaUI"
@@ -454,6 +963,9 @@ _STAGING_QUEUE_LOCK = threading.RLock()
 _PROCESSED_DOWNLOAD_CACHE = {}  # key -> staged dict
 _CURRENT_ACTIVE_STAGING_SESSION_ID = None
 _STAGING_SESSION_LOCK = threading.RLock()
+
+_PENDING_SAVE_POPUP = None
+_PENDING_SAVE_POPUP_LOCK = threading.RLock()
 
 def get_active_staging_session_id() -> str:
     global _CURRENT_ACTIVE_STAGING_SESSION_ID
@@ -2525,17 +3037,50 @@ def get_local_lan_ip() -> str:
     now_ts = time.time()
     if _CACHED_LOCAL_LAN_IP and (now_ts - _CACHED_LOCAL_LAN_IP_TIME) < 60.0:
         return _CACHED_LOCAL_LAN_IP
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(0.5)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
+    ip = None
+    for target in (("8.8.8.8", 80), ("10.255.255.255", 1)):
+        s = None
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(0.5)
+            s.connect(target)
+            cand = s.getsockname()[0]
+            if cand and not cand.startswith("127.") and not cand.startswith("169.254.") and cand != "0.0.0.0":
+                ip = cand
+                break
+        except Exception:
+            pass
+        finally:
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+    if not ip:
+        try:
+            infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+            candidates = []
+            for info in infos:
+                cand = info[4][0]
+                if cand and not cand.startswith("127.") and not cand.startswith("169.254.") and cand != "0.0.0.0":
+                    candidates.append(cand)
+            private_cand = next(
+                (
+                    c for c in candidates
+                    if c.startswith("192.168.") or c.startswith("10.") or (
+                        c.startswith("172.") and 16 <= int(c.split(".")[1]) <= 31
+                    )
+                ),
+                None,
+            )
+            ip = private_cand or (candidates[0] if candidates else None)
+        except Exception:
+            pass
+    if ip:
         _CACHED_LOCAL_LAN_IP = ip
         _CACHED_LOCAL_LAN_IP_TIME = now_ts
         return ip
-    except Exception:
-        return _CACHED_LOCAL_LAN_IP or "127.0.0.1"
+    return _CACHED_LOCAL_LAN_IP or "127.0.0.1"
 
 
 def get_desktop_health() -> dict:
@@ -3036,42 +3581,73 @@ def draw_vector_icon(pdf, name, x, y, size=3.5*mm, color=colors.HexColor("#4F46E
     pdf.restoreState()
 
 
-def generate_custom_qr(link, monogram_path, temp_dir):
-    """Generates an authentic scannable QR code with centered circular monogram emblem."""
-    qr = qrcode.QRCode(
-        error_correction=qrcode.constants.ERROR_CORRECT_H,
-        box_size=12,
-        border=1,
-    )
-    qr.add_data(link)
-    qr.make(fit=True)
-    qr_img = qr.make_image(fill_color="#0F172A", back_color="white").convert("RGBA")
-    
-    mono_path = STATIC_ROOT / "logo Monogram.png"
-    if not mono_path.is_file():
-        mono_path = STATIC_ROOT / "logo_emblem.png"
+def _build_branded_qr_png_bytes(link: str, monogram_path: str | Path | None = None) -> bytes:
+    """Builds a scannable branded PNG QR code with centered circular app icon badge."""
+    try:
+        qr = qrcode.QRCode(
+            error_correction=qrcode.constants.ERROR_CORRECT_H,
+            box_size=12,
+            border=1,
+        )
+        qr.add_data(link)
+        qr.make(fit=True)
+        qr_raw = qr.make_image(fill_color="#0F172A", back_color="white")
+        qr_img = qr_raw.convert("RGBA") if hasattr(qr_raw, "convert") else qr_raw
+    except Exception as exc:
+        logging.warning("QR generation failed (%s)", exc)
+        return b""
 
-    if mono_path.is_file():
+    mono_candidates = [
+        STATIC_ROOT / "logo Monogram.png",
+        STATIC_ROOT / "logo_emblem.png",
+        STATIC_ROOT / "icon-192.png",
+        STATIC_ROOT / "icon-512.png",
+    ]
+    if monogram_path:
+        mono_candidates.append(Path(monogram_path))
+    mono_path = next((p for p in mono_candidates if p.is_file()), None)
+
+    if mono_path is not None:
         try:
             mono_img = Image.open(mono_path).convert("RGBA")
-            target_size = int(qr_img.size[0] * 0.25)
-            mono_resized = mono_img.resize((target_size, target_size), Image.Resampling.LANCZOS)
-            
+            qr_w = int(qr_img.size[0])
+            target_size = max(1, int(qr_w * 0.25))
+            resampling = getattr(getattr(Image, "Resampling", Image), "LANCZOS", getattr(Image, "LANCZOS", 1))
+            mono_resized = mono_img.resize((target_size, target_size), resampling)
+
             badge_size = target_size + 14
             badge = Image.new("RGBA", (badge_size, badge_size), (0, 0, 0, 0))
             draw = ImageDraw.Draw(badge)
             draw.ellipse([0, 0, badge_size - 1, badge_size - 1], fill="white", outline="#C7D2FE", width=3)
-            
+
             offset = (badge_size - target_size) // 2
             badge.paste(mono_resized, (offset, offset), mask=mono_resized)
-            
+
             pos = ((qr_img.size[0] - badge_size) // 2, (qr_img.size[1] - badge_size) // 2)
             qr_img.paste(badge, pos, mask=badge)
-        except Exception:
-            pass
-            
+        except Exception as exc:
+            logging.warning("QR monogram overlay failed (%s)", exc)
+    else:
+        logging.warning("QR monogram/icon file not found in %s", STATIC_ROOT)
+
+    try:
+        buf = io.BytesIO()
+        try:
+            qr_img.save(buf, format="PNG")
+        except TypeError:
+            qr_img.save(buf)
+        return buf.getvalue()
+    except Exception as exc:
+        logging.warning("QR PNG encoding failed (%s)", exc)
+        return b""
+
+
+def generate_custom_qr(link, monogram_path, temp_dir):
+    """Generates an authentic scannable QR code with centered circular monogram emblem."""
+    png_bytes = _build_branded_qr_png_bytes(link, monogram_path=monogram_path)
     out_path = os.path.join(temp_dir, f"qr_final_{uuid.uuid4().hex[:8]}.png")
-    qr_img.save(out_path)
+    with open(out_path, "wb") as f:
+        f.write(png_bytes)
     return out_path
 
 
@@ -5022,6 +5598,67 @@ def open_in_file_manager(target_path: Path | str) -> str:
     else:
         subprocess.Popen(["xdg-open", p_str])
         return p_str
+
+
+def launch_vs_pdf_app(file_path: str = None) -> dict:
+    """Launch VS PDF (dedicated native application) or open file with VS PDF/default viewer."""
+    clean_target = str(file_path).strip() if file_path else None
+    if clean_target and ((clean_target.startswith('"') and clean_target.endswith('"')) or (clean_target.startswith("'") and clean_target.endswith("'"))):
+        clean_target = clean_target[1:-1].strip()
+
+    # Search for VS PDF binary candidates
+    candidates = [
+        APP_ROOT / "vs-pdf.exe",
+        APP_ROOT / "pdfcraft.exe",
+        APP_ROOT / "VS PDF" / "vs-pdf.exe",
+        APP_ROOT / "VS PDF" / "target" / "release" / "pdfcraft.exe",
+        APP_ROOT / "VS PDF" / "target" / "release" / "vs-pdf.exe",
+        APP_ROOT / "VS PDF" / "target" / "debug" / "pdfcraft.exe",
+        APP_ROOT.parent / "VS PDF" / "target" / "release" / "pdfcraft.exe",
+        APP_ROOT.parent / "VS PDF" / "target" / "release" / "vs-pdf.exe",
+        APP_ROOT.parent / "VS PDF" / "target" / "debug" / "pdfcraft.exe",
+        APP_ROOT.parent / "VS PDF" / "target" / "debug" / "vs-pdf.exe",
+    ]
+
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        p = Path(local_app_data) / "Programs" / "VS PDF"
+        candidates.extend([p / "vs-pdf.exe", p / "pdfcraft.exe"])
+
+    candidates.extend([
+        Path(r"C:\Program Files\VS PDF\vs-pdf.exe"),
+        Path(r"C:\Program Files\VS PDF\pdfcraft.exe"),
+        Path(r"C:\Program Files (x86)\VS PDF\vs-pdf.exe"),
+    ])
+
+    which_vs = shutil.which("vs-pdf")
+    if which_vs:
+        candidates.insert(0, Path(which_vs))
+    which_pdfcraft = shutil.which("pdfcraft")
+    if which_pdfcraft:
+        candidates.insert(0, Path(which_pdfcraft))
+
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                args = [str(cand)]
+                if clean_target:
+                    args.append(clean_target)
+                subprocess.Popen(args)
+                logging.info("Launched VS PDF executable: %s with args: %s", cand, args)
+                return {"ok": True, "launched": True, "binary": str(cand), "target": clean_target}
+        except Exception as exc:
+            logging.warning("Failed launching candidate %s: %s", cand, exc)
+
+    # If no binary found, but file path is given and exists: open in system viewer
+    if clean_target and Path(clean_target).exists():
+        try:
+            opened_path = open_in_file_manager(clean_target)
+            return {"ok": True, "opened_file": opened_path, "message": "Opened PDF in default system viewer."}
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed opening file: {exc}"}
+
+    return {"ok": False, "error": "VS PDF application (vs-pdf.exe) is not installed on this system. Please install VS PDF."}
 
 
 def get_github_auth_token():
@@ -7458,6 +8095,8 @@ def secure_resolve_ai_path(file_path_str: str, client_file_no: str = None, user_
                 if user_id.lower() not in assigned_users:
                     return False, None, f"Access denied: User {user_id} is not authorized for client {client_file_no}"
 
+    return True, str(p), None
+
 _PAIRING_FAILED_ATTEMPTS = {}  # ip -> [first_fail_time, count]
 _PAIRING_RATE_LOCK = threading.Lock()
 
@@ -7566,7 +8205,7 @@ class Handler(BaseHTTPRequestHandler):
         if req_headers:
             self.send_header("Access-Control-Allow-Headers", req_headers)
         else:
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-VS-Session-Token, Authorization, X-VS-Device-Id, X-VS-Handshake-Token, X-VS-App-Mode, X-Requested-With, Accept")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-VS-Session-Token, Authorization, X-VS-Device-Id, X-VS-Handshake-Token, X-VS-App-Mode, X-Capture-Token, X-Requested-With, Accept")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Private-Network", "true")
         self.send_header("Access-Control-Max-Age", "86400")
@@ -7637,8 +8276,11 @@ class Handler(BaseHTTPRequestHandler):
         cookie_val = "vs_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
         self.send_header("Set-Cookie", cookie_val)
 
-    def reject(self, status, message):
-        self.send_json({"error": message}, status)
+    def reject(self, status, message, error_code=None):
+        payload = {"error": message}
+        if error_code:
+            payload["error_code"] = error_code
+        self.send_json(payload, status)
 
     def protect_api(self, path: str) -> bool:
         if not self.is_local_client():
@@ -7648,6 +8290,9 @@ class Handler(BaseHTTPRequestHandler):
             handshake = self.headers.get("X-VS-Handshake-Token", "").strip()
             if _HANDSHAKE_TOKEN and handshake == _HANDSHAKE_TOKEN:
                 return True
+            if ipaddress.ip_address(self.client_address[0]).is_loopback:
+                return True
+        if path in ("/api/save-popup/trigger", "/api/save-popup/pending"):
             if ipaddress.ip_address(self.client_address[0]).is_loopback:
                 return True
         public_endpoints = {
@@ -7683,6 +8328,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/system/browse-folder",
             "/api/clients/sample-template",
             "/api/google/callback",
+            "/api/save-popup/trigger",
+            "/api/save-popup/pending",
             "/api/template.csv",
             "/api/template.xlsx"
         }
@@ -7699,9 +8346,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.reject(403, "Device or user account is currently disabled.")
                 return False
 
+        query_params = parse_qs(urlparse(self.path).query)
+        cap_token = (
+            (query_params.get("t") or [""])[0].strip()
+            or self.headers.get("X-Capture-Token", "").strip()
+        )
+        if _is_scoped_mobile_capture_allowed(self.command, path, cap_token, self.is_local_client()):
+            return True
+
         ctx = self.get_auth_context()
         if not ctx:
-            self.reject(401, "Authentication required. Please log in.")
+            self.reject(401, "App session expired or not signed in. Please sign in to VS Database.", error_code="app_auth_required")
             return False
 
         if path.startswith("/api/admin/") or path.startswith("/api/host/devices") or path == "/api/host/pairing/generate-pin":
@@ -7745,11 +8400,11 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.command in ("POST", "PUT", "DELETE"):
             if ctx.get("role") == "readonly" or ctx.get("device_status") != "approved":
-                self.reject(403, "Mutation forbidden: Read-only mode enforced on this device.")
+                self.reject(403, "Mutation forbidden: Read-only mode enforced on this device.", error_code="readonly_mode")
                 return False
-            if (path == "/api/ai/settings" or path.startswith("/api/ai/sources/")):
+            if (path in ("/api/ai/settings", "/api/ai/settings/test") or path.startswith("/api/ai/sources/")):
                 if ctx.get("role") != "host":
-                    self.reject(403, "Access restricted: Host administrator privileges required to modify AI configuration or statutory sources.")
+                    self.reject(403, "Access restricted: Host administrator privileges required to modify AI configuration or statutory sources.", error_code="host_admin_required")
                     return False
         return True
 
@@ -7762,9 +8417,23 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    MAX_JSON_BODY_BYTES = 150 * 1024 * 1024
+
     def read_json(self):
-        length = int(self.headers.get("Content-Length", "0"))
-        return json.loads(self.rfile.read(length) or b"{}")
+        raw_len = str(self.headers.get("Content-Length", "0")).strip()
+        try:
+            length = int(raw_len or "0")
+        except ValueError:
+            raise ValueError("Invalid Content-Length header.")
+        if length < 0:
+            raise ValueError("Invalid negative Content-Length.")
+        if length > self.MAX_JSON_BODY_BYTES:
+            raise OverflowError(f"Request body too large ({length} bytes > {self.MAX_JSON_BODY_BYTES} byte limit).")
+        raw_body = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            return json.loads(raw_body or b"{}")
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Malformed JSON request body: {exc.msg}")
 
     def do_OPTIONS(self):
         if not self.is_local_client() and not self.is_host_client():
@@ -7780,6 +8449,12 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/health":
             return self.send_json({"ok": True, "server_time": now()})
+
+        if path == "/api/open-vs-pdf":
+            query = parse_qs(urlparse(self.path).query)
+            target_path = query.get("file_path", [None])[0] or query.get("path", [None])[0]
+            res = launch_vs_pdf_app(target_path)
+            return self.send_json(res)
 
         if path == "/api/sync/version":
             return self.send_json({"version": DATA_VERSION, "server_time": now()})
@@ -8091,6 +8766,7 @@ class Handler(BaseHTTPRequestHandler):
                 GOOGLE_TOKEN_FILE.write_text(flow.credentials.to_json(), encoding="utf-8")
                 with db() as con:
                     con.execute("INSERT INTO settings(key,value) VALUES('google_oauth_code_verifier','') ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+                    con.execute("INSERT INTO settings(key,value) VALUES('google_oauth_state','') ON CONFLICT(key) DO UPDATE SET value=excluded.value")
                 html = b"""<!DOCTYPE html>
 <html>
 <head>
@@ -8107,17 +8783,24 @@ class Handler(BaseHTTPRequestHandler):
 <body>
     <div class="card">
         <div class="icon">&#x2705;</div>
-        <h2>Google Drive Connected Successfully!</h2>
-        <p>Your Google Drive account has been verified and authenticated. You can now close this tab and return to VS Database.</p>
-        <button class="btn" onclick="window.close()">Close Window</button>
+        <h2>Google Drive Connected!</h2>
+        <p id="status-msg">Your Google Drive account has been verified and authenticated. You can now close this browser tab and return to VS Database.</p>
+        <button id="close-btn" class="btn" onclick="window.close()">Close Tab</button>
     </div>
     <script>
-        try {
+        (function() {
+            const msg = document.getElementById('status-msg');
+            const btn = document.getElementById('close-btn');
             if (window.opener) {
-                window.opener.postMessage({ type: 'GOOGLE_DRIVE_CONNECTED' }, '*');
+                try {
+                    window.opener.postMessage({ type: 'GOOGLE_DRIVE_CONNECTED' }, '*');
+                } catch (e) {}
+                if (msg) msg.textContent = 'Your Google Drive account is connected. Closing this window and returning to VS Database...';
+                setTimeout(function() { window.close(); }, 1500);
+            } else {
+                if (btn) btn.style.display = 'none';
             }
-        } catch(e) {}
-        setTimeout(() => { window.close(); }, 3500);
+        })();
     </script>
 </body>
 </html>"""
@@ -8624,6 +9307,20 @@ class Handler(BaseHTTPRequestHandler):
                 _PENDING_DESKTOP_ROUTE = None
             return self.send_json({"ok": True, "has_route": bool(ret_route), "route": ret_route})
 
+        if path == "/api/save-popup/pending":
+            global _PENDING_SAVE_POPUP
+            with _PENDING_SAVE_POPUP_LOCK:
+                ret = _PENDING_SAVE_POPUP
+                _PENDING_SAVE_POPUP = None
+            return self.send_json({
+                "ok": True,
+                "success": True,
+                "has_popup": bool(ret),
+                "pending": bool(ret),
+                "popup": ret,
+                "data": ret
+            })
+
         if path == "/api/desktop/pending_browser_return":
             global _PENDING_BROWSER_RETURN
             with _PENDING_BROWSER_RETURN_LOCK:
@@ -8693,6 +9390,21 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/csv")
             self.send_header("Content-Disposition", "attachment; filename=practive-client-template.csv")
+            self.send_header("Content-Length", len(raw))
+            self.end_headers()
+            return self.wfile.write(raw)
+
+        if path == "/mobile-capture":
+            if not self.is_local_client():
+                return self.reject(403, "This server accepts requests from private LAN devices only.")
+            mc_page = STATIC_ROOT / "mobile_capture.html"
+            if not mc_page.is_file():
+                return self.send_json({"ok": False, "error": "Mobile capture page not found."}, 404)
+            raw = mc_page.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store, max-age=0")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Length", len(raw))
             self.end_headers()
             return self.wfile.write(raw)
@@ -8775,15 +9487,33 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            path, payload = urlparse(self.path).path, self.read_json()
+            path = urlparse(self.path).path
             if path.startswith("/api/") and not self.protect_api(path):
                 return
+            try:
+                payload = self.read_json()
+            except OverflowError as pe:
+                return self.send_json({"ok": False, "error": str(pe)}, 413)
+            except ValueError as ve:
+                return self.send_json({"ok": False, "error": str(ve)}, 400)
 
             if path.startswith("/api/ai/"):
                 return self.handle_ai_post(path, payload)
 
             if path.startswith("/api/automation/"):
                 return self.handle_automation_post(path, payload)
+
+            if path == "/api/open-vs-pdf":
+                target_path = payload.get("file_path") or payload.get("path")
+                res = launch_vs_pdf_app(target_path)
+                return self.send_json(res)
+
+            if path == "/api/folder/open":
+                target_path = payload.get("path") or payload.get("folder_path")
+                if not target_path:
+                    raise ValueError("Missing path in request body")
+                opened_str = open_in_file_manager(target_path)
+                return self.send_json({"ok": True, "opened_path": opened_str})
 
             if path == "/api/auth/setup-host":
                 client_ip = self.client_address[0]
@@ -9332,9 +10062,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/google/credentials":
                 raw = base64.b64decode(payload.get("file_base64", ""))
                 config = json.loads(raw.decode("utf-8"))
-                if "web" not in config:
-                    raise ValueError("Use a Google OAuth Web Application credentials JSON file.")
+                if "web" not in config and "installed" not in config:
+                    raise ValueError("Use a Google OAuth Web Application or Desktop App credentials JSON file.")
                 GOOGLE_CLIENT_FILE.write_bytes(raw)
+                try:
+                    eff_uri = get_effective_google_redirect_uri()
+                    p_port = urlparse(eff_uri).port
+                    ensure_oauth_callback_bridge(p_port or PORT)
+                except Exception as p_err:
+                    logging.warning("Could not parse or bridge redirect port after credentials upload: %s", p_err)
                 return self.send_json(google_status())
 
             if path == "/api/google/connect":
@@ -10266,6 +11002,50 @@ class Handler(BaseHTTPRequestHandler):
                 bring_res = bring_desktop_app_to_front(auto_spawn=False)
                 return self.send_json({"ok": True, "route": route, "window": bring_res})
 
+            if path == "/api/save-popup/trigger":
+                file_path = str(payload.get("file_path") or payload.get("filePath") or "").strip()
+                file_name = str(payload.get("file_name") or payload.get("fileName") or "").strip()
+                client_file_no = str(payload.get("client_file_no") or payload.get("clientFileNo") or "").strip()
+
+                if not file_name and file_path:
+                    file_name = os.path.basename(file_path)
+
+                staged_info = None
+                if file_path and os.path.isfile(file_path):
+                    try:
+                        sess_id = get_active_staging_session_id()
+                        staged_info = staging_mgr.add_file_from_disk(
+                            sess_id,
+                            file_path,
+                            original_name=file_name
+                        )
+                    except Exception as stage_err:
+                        logging.warning(f"[SavePopup] Auto-stage file from disk warning: {stage_err}")
+
+                popup_data = {
+                    "file_path": file_path,
+                    "file_name": file_name,
+                    "client_file_no": client_file_no,
+                    "staged_file": staged_info,
+                    "timestamp": time.time()
+                }
+
+                global _PENDING_SAVE_POPUP
+                with _PENDING_SAVE_POPUP_LOCK:
+                    _PENDING_SAVE_POPUP = popup_data
+
+                bring_res = bring_desktop_app_to_front(auto_spawn=False)
+                return self.send_json({
+                    "ok": True,
+                    "success": True,
+                    "triggered": True,
+                    "popup": popup_data,
+                    "item": popup_data,
+                    "staged": bool(staged_info),
+                    "staged_info": staged_info,
+                    "window": bring_res
+                })
+
             if path == "/api/desktop/ui-attach":
                 inst_id = payload.get("instance_id") or uuid.uuid4().hex
                 pid = payload.get("pid")
@@ -10999,9 +11779,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"ok": True, "hardware": vs_ai_engine.detect_system_hardware()})
 
             if path == "/api/ai/settings":
+                ctx = self.get_auth_context()
                 gemini_health = ai_engine.gemini.check_health()
                 raw_k = ai_engine.gemini.get_api_key() or ""
-                masked_k = (raw_k[:4] + "..." + raw_k[-4:]) if len(raw_k) > 8 else ("****" if raw_k else "")
+                masked_k = ai_engine.gemini.mask_api_key(raw_k)
                 return self.send_json({
                     "ok": True,
                     "has_api_key": gemini_health.get("has_api_key", False),
@@ -11009,7 +11790,9 @@ class Handler(BaseHTTPRequestHandler):
                     "has_oauth": gemini_health.get("has_oauth", False),
                     "active_model": "VS AI Fast Core",
                     "status": gemini_health.get("status", "Key Required"),
-                    "message": gemini_health.get("message", "")
+                    "error_code": gemini_health.get("error_code"),
+                    "message": gemini_health.get("message", ""),
+                    "can_edit": bool(ctx and ctx.get("role") == "host"),
                 })
 
             if path == "/api/ai/conversations":
@@ -11292,14 +12075,49 @@ class Handler(BaseHTTPRequestHandler):
         try:
             ctx = self.get_auth_context()
             user = ctx["user_id"] if ctx else "User"
+            if path == "/api/ai/settings/test":
+                api_key = (payload.get("gemini_api_key") or payload.get("api_key") or payload.get("vs_ai_key") or "").strip()
+                model_opt = (payload.get("model") or "").strip() or None
+                val_res = ai_engine.gemini.validate_api_key(api_key=api_key or None, model=model_opt)
+                code_map = {"missing_key": 400, "invalid_key": 400, "vsai_oauth_error": 400, "quota_exhausted": 429, "unsupported_model": 404, "network_error": 502, "server_error": 502}
+                http_code = 200 if val_res.get("ok") else code_map.get(val_res.get("error_code"), 400)
+                return self.send_json(val_res, http_code)
+
             if path == "/api/ai/settings":
-                api_key = payload.get("gemini_api_key", "").strip() or payload.get("api_key", "").strip() or payload.get("vs_ai_key", "").strip()
-                if api_key:
-                    ai_engine.gemini.set_api_key(api_key)
+                if payload.get("action") == "clear" or payload.get("clear_key") is True:
+                    ai_engine.gemini.clear_api_key()
+                    health = ai_engine.gemini.check_health()
+                    return self.send_json({"ok": True, "saved": False, "cleared": True, "masked_key": "", "health": health})
+
+                api_key = (payload.get("gemini_api_key") or payload.get("api_key") or payload.get("vs_ai_key") or "").strip()
+                if not api_key:
+                    return self.send_json({
+                        "ok": False,
+                        "saved": False,
+                        "error_code": "missing_key",
+                        "error": "Please enter a Gemini API key.",
+                    }, 400)
+
+                if payload.get("skip_validation") is not True:
+                    val_res = ai_engine.gemini.validate_api_key(api_key=api_key, model=(payload.get("model") or "").strip() or None)
+                    if not val_res.get("ok"):
+                        code_map = {"missing_key": 400, "invalid_key": 400, "quota_exhausted": 429, "unsupported_model": 404, "network_error": 502, "server_error": 502}
+                        return self.send_json({
+                            "ok": False,
+                            "saved": False,
+                            "error_code": val_res.get("error_code", "invalid_key"),
+                            "error": val_res.get("error") or val_res.get("message") or "API key validation failed.",
+                            "status": val_res.get("status", "Validation Failed"),
+                        }, code_map.get(val_res.get("error_code"), 400))
+                    if val_res.get("resolved_model"):
+                        ai_engine.gemini.set_active_model(val_res["resolved_model"])
+
+                ai_engine.gemini.set_api_key(api_key)
                 health = ai_engine.gemini.check_health()
                 return self.send_json({
                     "ok": True,
-                    "saved": bool(api_key),
+                    "saved": True,
+                    "masked_key": ai_engine.gemini.mask_api_key(api_key),
                     "health": health
                 })
 
@@ -12660,8 +13478,155 @@ TASK:
             if path.startswith("/api/automation/masters"):
                 query = parse_qs(urlparse(self.path).query)
                 comp = query.get("company", [None])[0]
-                res = automation_engine.tally_client.get_company_masters(comp)
+                force_ref = query.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                res = automation_engine.tally_client.get_company_masters(comp, force_refresh=force_ref)
+                inv_masters = automation_engine.tally_client.get_invoice_masters(comp, force_refresh=force_ref)
+                if isinstance(res, dict):
+                    res = dict(res)
+                    counts = dict(res.get("counts") or {})
+                    if isinstance(inv_masters, dict) and inv_masters.get("ok"):
+                        res["stock_items"] = inv_masters.get("stock_items", [])
+                        res["stock_groups"] = inv_masters.get("stock_groups", [])
+                        res["stock_categories"] = inv_masters.get("stock_categories", [])
+                        res["units"] = inv_masters.get("units", [])
+                        res["godowns"] = inv_masters.get("godowns", [])
+                        res["company_gstin"] = inv_masters.get("company_gstin", "")
+                        res["company_state"] = inv_masters.get("company_state", "")
+                        if not res.get("ledgers") and inv_masters.get("ledgers"):
+                            res["ledgers"] = inv_masters.get("ledgers", [])
+                        if not res.get("voucher_types") and inv_masters.get("voucher_types"):
+                            res["voucher_types"] = inv_masters.get("voucher_types", [])
+                        if not res.get("ok"):
+                            res["ok"] = True
+                            res.pop("error", None)
+                        inv_counts = inv_masters.get("counts") or {}
+                        counts["stock_items"] = inv_counts.get("stock_items", len(res["stock_items"]))
+                        counts["units"] = inv_counts.get("units", len(res["units"]))
+                        counts["godowns"] = inv_counts.get("godowns", len(res["godowns"]))
+                        counts["ledgers"] = len(res.get("ledgers", []))
+                        counts["voucher_types"] = len(res.get("voucher_types", []))
+                    else:
+                        res.setdefault("stock_items", [])
+                        res.setdefault("stock_groups", [])
+                        res.setdefault("stock_categories", [])
+                        res.setdefault("units", [])
+                        res.setdefault("godowns", [])
+                        if not res.get("ok") and not res.get("error") and isinstance(inv_masters, dict) and inv_masters.get("error"):
+                            res["error"] = inv_masters["error"]
+                    res["counts"] = counts
                 return self.send_json(res)
+
+            # 3b. Bulk Invoice Upload: Fetch persisted batch state & UI invoices
+            if path.startswith("/api/automation/invoices/batches/"):
+                batch_id = path.split("/")[5]
+                bres = invoice_engine.get_batch(batch_id)
+                if not bres.get("ok"):
+                    return self.send_json(bres, 404)
+                batch_meta = bres.get("batch") or {}
+                b_dir = batch_meta.get("direction", "Purchase")
+                b_mode = batch_meta.get("default_mode", "Item")
+                return self.send_json({
+                    "ok": True,
+                    "session_id": batch_id,
+                    "batch_id": batch_id,
+                    "batch": batch_meta,
+                    "invoices": [_engine_invoice_to_ui(inv, b_dir, b_mode) for inv in bres.get("invoices", [])],
+                })
+
+            # 3c. Bulk Invoice Upload: Poll async OCR/ingestion job status
+            if path.startswith("/api/automation/invoices/jobs/"):
+                jid = path.split("/")[5]
+                with db() as con:
+                    job_row = con.execute("SELECT * FROM ai_jobs WHERE job_id = ?", (jid,)).fetchone()
+                if not job_row:
+                    return self.send_json({"ok": False, "error": "Job not found"}, 404)
+                with _INVOICE_JOB_LOCK:
+                    job_result = _INVOICE_JOB_RESULTS.get(jid)
+                return self.send_json({"ok": True, "job": dict(job_row), "result": job_result})
+
+            # 3d. Bulk Invoice Upload: Rendered PNG page preview
+            if path.startswith("/api/automation/invoices/documents/") and "/page/" in path:
+                parts = path.split("/")
+                if len(parts) >= 8:
+                    doc_id = parts[5]
+                    try:
+                        page_num = max(1, int(parts[7]))
+                    except ValueError:
+                        return self.send_json({"ok": False, "error": "Invalid page number"}, 400)
+                    query = parse_qs(urlparse(self.path).query)
+                    try:
+                        dpi = max(72, min(300, int(query.get("dpi", ["160"])[0])))
+                        rot = int(query.get("rot", ["0"])[0]) % 360
+                    except ValueError:
+                        dpi, rot = 160, 0
+                    ok_img, img_bytes, err_msg = invoice_engine.get_document_preview_png(doc_id, page_num=page_num, dpi=dpi, rotation=rot)
+                    if not ok_img:
+                        return self.send_json({"ok": False, "error": err_msg}, 404)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", len(img_bytes))
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Cache-Control", "private, max-age=300")
+                    self.send_cors_headers()
+                    self.end_headers()
+                    return self.wfile.write(img_bytes)
+
+            # 3e. Bulk Invoice Upload: Download original preserved document securely
+            if path.startswith("/api/automation/invoices/documents/") and path.endswith("/download"):
+                doc_id = path.split("/")[5]
+                ok_f, fpath, safe_name, err_msg = invoice_engine.get_document_file(doc_id)
+                if not ok_f or not fpath:
+                    return self.send_json({"ok": False, "error": err_msg or "Document not found"}, 404)
+                raw_data = fpath.read_bytes()
+                ctype = mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", len(raw_data))
+                self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_cors_headers()
+                self.end_headers()
+                return self.wfile.write(raw_data)
+
+            # 3f. Mobile Camera Capture: Poll session status or fetch captured image thumbnail
+            if path.startswith("/api/automation/invoices/capture-sessions/"):
+                rest = path[len("/api/automation/invoices/capture-sessions/"):]
+                parts = rest.split("/")
+                if len(parts) == 1 and parts[0]:
+                    cap_token = unquote(parts[0]).strip()
+                    sess = _get_valid_mobile_capture_session(cap_token)
+                    if not sess:
+                        return self.send_json({
+                            "ok": False,
+                            "error": "Capture session expired or not found.",
+                            "error_code": "capture_session_expired",
+                        }, 404)
+                    return self.send_json(_serialize_mobile_capture_session(sess))
+                if len(parts) == 3 and parts[0] and parts[1] == "thumb" and parts[2]:
+                    cap_token = unquote(parts[0]).strip()
+                    file_id = unquote(parts[2]).strip()
+                    with _MOBILE_CAPTURE_LOCK:
+                        sess = _get_valid_mobile_capture_session(cap_token)
+                        if not sess:
+                            return self.send_json({
+                                "ok": False,
+                                "error": "Capture session expired or not found.",
+                                "error_code": "capture_session_expired",
+                            }, 404)
+                        fentry = sess["files"].get(file_id)
+                        if not fentry:
+                            return self.send_json({"ok": False, "error": "Captured file not found."}, 404)
+                        raw_bytes = fentry["bytes"]
+                        mime_type = fentry.get("mime_type") or "application/octet-stream"
+                    self.send_response(200)
+                    self.send_header("Content-Type", mime_type)
+                    self.send_header("Content-Length", len(raw_bytes))
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Cache-Control", "no-store, max-age=0")
+                    self.send_cors_headers()
+                    self.end_headers()
+                    return self.wfile.write(raw_bytes)
+                return self.send_json({"error": "Unknown Automation GET endpoint"}, 404)
 
             # 4. Get import session summary
             if path.startswith("/api/automation/sessions/") and not "/transactions" in path and not "/validate" in path:
@@ -12756,13 +13721,18 @@ TASK:
                     return self.send_json({"ok": False, "error": "Filename is required"}, 400)
 
                 target_file_path = None
+                uploaded_temp = False
                 if file_b64:
-                    raw_bytes = base64.b64decode(file_b64)
+                    try:
+                        raw_bytes = base64.b64decode(file_b64, validate=True)
+                    except Exception:
+                        return self.send_json({"ok": False, "error": "Invalid base64 statement payload"}, 400)
                     uploads_dir = DATA_ROOT / "automation_uploads"
                     uploads_dir.mkdir(exist_ok=True)
                     safe_fname = f"{uuid.uuid4().hex[:8]}_{re.sub(r'[^a-zA-Z0-9_.-]', '_', filename)}"
                     target_file_path = uploads_dir / safe_fname
                     target_file_path.write_bytes(raw_bytes)
+                    uploaded_temp = True
                 elif existing_path and Path(existing_path).exists():
                     target_file_path = Path(existing_path)
                 else:
@@ -12775,6 +13745,11 @@ TASK:
                     bank_account_ledger=bank_ledger,
                     financial_year=fy
                 )
+                if uploaded_temp and not res.get("ok"):
+                    try:
+                        target_file_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
                 return self.send_json(res)
 
             # 3. Bulk assign ledger
@@ -12837,13 +13812,15 @@ TASK:
                 is_edu = bool(payload.get("is_educational_mode", True))
                 remap_edu = bool(payload.get("remap_edu_dates", False))
                 confirmed_remap = bool(payload.get("user_confirmed_remap", False))
+                retry_failed = bool(payload.get("retry_failed", False))
                 res = automation_engine.post_approved_session_to_tally(
                     sess_id,
                     batch_size=batch_size,
                     run_all=run_all,
                     is_educational_mode=is_edu,
                     remap_edu_dates=remap_edu,
-                    user_confirmed_remap=confirmed_remap
+                    user_confirmed_remap=confirmed_remap,
+                    retry_failed=retry_failed
                 )
                 return self.send_json(res)
 
@@ -12859,6 +13836,681 @@ TASK:
                 res = automation_engine.process_ask_tally_query(sess_id, company, query)
                 res["session_id"] = sess_id
                 return self.send_json(res)
+
+            # 7b. Mobile Camera Capture: Create QR session (authenticated)
+            if path == "/api/automation/invoices/capture-sessions":
+                ctx = self.get_auth_context()
+                owner_user_id = (ctx or {}).get("user_id") or ""
+                company = str(payload.get("company_name") or "").strip()
+                bill_type = str(payload.get("bill_type") or "Purchase").strip() or "Purchase"
+                raw_mode = str(payload.get("default_mode") or "Item")
+                sess = _create_mobile_capture_session(
+                    owner_user_id=owner_user_id,
+                    company_name=company,
+                    bill_type=bill_type,
+                    default_mode=raw_mode,
+                )
+                token = sess["token"]
+                lan_ip = get_local_lan_ip() or "127.0.0.1"
+                lan_url = f"http://{lan_ip}:{PORT}/mobile-capture?t={token}"
+                qr_bytes = _build_branded_qr_png_bytes(lan_url)
+                qr_b64 = base64.b64encode(qr_bytes).decode("ascii") if qr_bytes else ""
+                qr_data_url = f"data:image/png;base64,{qr_b64}" if qr_b64 else ""
+                return self.send_json({
+                    "ok": True,
+                    "token": token,
+                    "url": lan_url,
+                    "qr_b64": qr_b64,
+                    "qr_data_url": qr_data_url,
+                    "expires_at": sess["expires_at"],
+                    "ttl_seconds": MOBILE_CAPTURE_TTL_SECONDS,
+                    "company_name": sess["company_name"],
+                    "lan_ip": lan_ip,
+                    "port": PORT,
+                    "host_mode": HOST_MODE,
+                })
+
+            # 7c. Mobile Camera Capture: Instant bill upload from phone
+            if path == "/api/automation/invoices/capture-upload":
+                query_params = parse_qs(urlparse(self.path).query)
+                cap_token = (
+                    (query_params.get("t") or [""])[0].strip()
+                    or str(payload.get("token") or "").strip()
+                    or self.headers.get("X-Capture-Token", "").strip()
+                )
+                if not _get_valid_mobile_capture_session(cap_token):
+                    return self.send_json({
+                        "ok": False,
+                        "error": "Capture session expired or not found.",
+                        "error_code": "capture_session_expired",
+                    }, 404)
+                fname = str(payload.get("filename") or payload.get("name") or "capture.jpg")
+                mime_type = str(payload.get("mime_type") or "")
+                b64 = str(payload.get("file_base64") or payload.get("data_b64") or "")
+                if b64.startswith("data:") and "," in b64:
+                    header_meta, b64 = b64.split(",", 1)
+                    if not mime_type and ";" in header_meta:
+                        mime_type = header_meta[5:].split(";", 1)[0].strip()
+                b64_clean = re.sub(r"\s+", "", b64)
+                if not b64_clean:
+                    return self.send_json({"ok": False, "error": "Empty file payload."}, 400)
+                try:
+                    fbytes = base64.b64decode(b64_clean, validate=True)
+                except Exception:
+                    return self.send_json({"ok": False, "error": "Malformed base64 file payload."}, 400)
+                ok_add, res_obj, status_code = _add_mobile_capture_file(
+                    cap_token, fname, fbytes, mime_type=mime_type
+                )
+                return self.send_json(res_obj, status_code)
+
+            # 7d. Mobile Camera Capture: Remove a captured file from active session
+            if path == "/api/automation/invoices/capture-remove":
+                query_params = parse_qs(urlparse(self.path).query)
+                cap_token = (
+                    (query_params.get("t") or [""])[0].strip()
+                    or str(payload.get("token") or "").strip()
+                    or self.headers.get("X-Capture-Token", "").strip()
+                )
+                file_id = str(payload.get("file_id") or "").strip()
+                ok_rem, res_obj, status_code = _remove_mobile_capture_file(cap_token, file_id)
+                return self.send_json(res_obj, status_code)
+
+            # 7e. Mobile Camera Capture: Close / discard session (authenticated)
+            if path.startswith("/api/automation/invoices/capture-sessions/") and path.endswith("/close"):
+                rest = path[len("/api/automation/invoices/capture-sessions/"):]
+                parts = rest.split("/")
+                if len(parts) == 2 and parts[0] and parts[1] == "close":
+                    cap_token = unquote(parts[0]).strip()
+                    with _MOBILE_CAPTURE_LOCK:
+                        _MOBILE_CAPTURE_SESSIONS.pop(cap_token, None)
+                    return self.send_json({"ok": True})
+                return self.send_json({"error": "Unknown Automation POST endpoint"}, 404)
+
+            # 8. Bulk Invoice Upload: Upload & Extract (sync or async job)
+            if path == "/api/automation/invoices/upload":
+                company = str(payload.get("company_name") or "").strip()
+                bill_type = payload.get("bill_type", "Purchase")
+                raw_mode = str(payload.get("default_mode", "Item"))
+                default_mode = "Accounting" if "accounting" in raw_mode.lower() else "Item"
+                split_mode = str(payload.get("split_mode", "auto") or "auto").strip().lower()
+                raw_files = payload.get("files", [])
+                capture_token = str(payload.get("capture_token") or "").strip()
+                async_mode = bool(payload.get("async_job", False))
+                if not company:
+                    return self.send_json({"ok": False, "error": "Company name is required"}, 400)
+                if raw_files and not isinstance(raw_files, list):
+                    return self.send_json({"ok": False, "error": "Invalid invoice files payload"}, 400)
+
+                files_for_engine = []
+                decode_errors = []
+                if isinstance(raw_files, list):
+                    for rf in raw_files:
+                        if not isinstance(rf, dict):
+                            decode_errors.append({"filename": "unknown", "error": "Invalid file payload object."})
+                            continue
+                        fname = str(rf.get("name") or rf.get("filename") or "invoice.bin")
+                        b64 = str(rf.get("data_b64") or rf.get("file_base64") or "")
+                        if "," in b64 and b64.startswith("data:"):
+                            b64 = b64.split(",", 1)[1]
+                        b64_clean = re.sub(r"\s+", "", b64)
+                        if not b64_clean:
+                            decode_errors.append({"filename": fname, "error": "Empty file payload."})
+                            continue
+                        try:
+                            fbytes = base64.b64decode(b64_clean, validate=True)
+                        except Exception:
+                            decode_errors.append({"filename": fname, "error": "Malformed base64 file payload."})
+                            continue
+                        if len(fbytes) > 50 * 1024 * 1024:
+                            decode_errors.append({"filename": fname, "error": f"File '{fname}' exceeds 50 MB size limit."})
+                            continue
+                        files_for_engine.append({"filename": fname, "bytes": fbytes})
+
+                if not capture_token and not files_for_engine:
+                    return self.send_json({
+                        "ok": False,
+                        "error": decode_errors[0]["error"] if decode_errors else "No invoice files uploaded",
+                        "errors": decode_errors,
+                        "invoices": [],
+                    }, 400)
+
+                batch_res = invoice_engine.create_batch(company, direction=bill_type, default_mode=default_mode)
+                if not batch_res.get("ok"):
+                    return self.send_json(batch_res, 400)
+                batch_id = batch_res["batch_id"]
+
+                if capture_token:
+                    ok_cap, cap_files, cap_err = _pop_mobile_capture_files(capture_token)
+                    if not ok_cap:
+                        return self.send_json({
+                            "ok": False,
+                            "error": cap_err or "Capture session expired or not found.",
+                            "error_code": "capture_session_expired",
+                        }, 404)
+                    files_for_engine = cap_files + files_for_engine
+
+                if not files_for_engine:
+                    return self.send_json({
+                        "ok": False,
+                        "error": decode_errors[0]["error"] if decode_errors else "No invoice files uploaded",
+                        "errors": decode_errors,
+                        "invoices": [],
+                    }, 400)
+
+                def _run_ingest_pipeline():
+                    ingest_res = invoice_engine.ingest_files(batch_id, files_for_engine, split_mode=split_mode)
+                    all_errors = decode_errors + list(ingest_res.get("errors", []))
+                    ui_invoices = [_engine_invoice_to_ui(inv, bill_type, default_mode) for inv in ingest_res.get("invoices", [])]
+                    return {
+                        "ok": bool(ui_invoices) or not all_errors,
+                        "session_id": batch_id,
+                        "batch_id": batch_id,
+                        "invoices": ui_invoices,
+                        "errors": all_errors,
+                        "warnings": ingest_res.get("warnings", []) or [
+                            e.get("error", "") for e in all_errors if e.get("error")
+                        ],
+                        "error": (all_errors[0].get("error", "Failed to ingest invoice files") if (not ui_invoices and all_errors) else ""),
+                    }
+
+                if async_mode:
+                    ctx = self.get_auth_context()
+                    actor_id = ctx["user_id"] if ctx else "User"
+
+                    def _bg_invoice_job(jid: str):
+                        res_obj = _run_ingest_pipeline()
+                        with _INVOICE_JOB_LOCK:
+                            if len(_INVOICE_JOB_RESULTS) > 30:
+                                _INVOICE_JOB_RESULTS.pop(next(iter(_INVOICE_JOB_RESULTS)), None)
+                            _INVOICE_JOB_RESULTS[jid] = res_obj
+
+                    job_id = ai_job_queue.enqueue("Invoice Batch OCR & Ingestion", _bg_invoice_job, user_id=actor_id)
+                    return self.send_json({
+                        "ok": True,
+                        "queued": True,
+                        "job_id": job_id,
+                        "session_id": batch_id,
+                        "batch_id": batch_id,
+                    }, 202)
+
+                out = _run_ingest_pipeline()
+                if not out.get("ok"):
+                    return self.send_json(out, 400)
+                return self.send_json(out)
+
+            # 9. Bulk Invoice Upload: Validate Batch
+            if path == "/api/automation/invoices/validate":
+                batch_id = payload.get("session_id") or payload.get("batch_id")
+                ui_invoices = payload.get("invoices", [])
+                if not batch_id:
+                    return self.send_json({"ok": False, "error": "session_id is required"}, 400)
+
+                ctx = self.get_auth_context()
+                actor = ctx["user_id"] if ctx else "User"
+                for inv in ui_invoices:
+                    inv_id = inv.get("id") or inv.get("invoice_id")
+                    if inv_id:
+                        ok_own, err_own = _check_invoice_belongs_and_editable(inv_id, batch_id, allow_posted=True)
+                        if not ok_own:
+                            return self.send_json({"ok": False, "error": err_own}, 400)
+                        if str(inv.get("post_status") or inv.get("posting_status") or "").lower() != "posted":
+                            invoice_engine.update_invoice(inv_id, _ui_invoice_to_engine_updates(inv), actor=actor)
+                val_res = invoice_engine.validate_batch(batch_id)
+                if not val_res.get("ok"):
+                    return self.send_json(val_res, 400)
+                results = []
+                for item in val_res.get("details", []):
+                    errs = item.get("errors", [])
+                    results.append({
+                        "id": item.get("invoice_id"),
+                        "invoice_no": item.get("invoice_no"),
+                        "ok": len(errs) == 0,
+                        "status": "valid" if len(errs) == 0 else "error",
+                        "messages": errs
+                    })
+                bres = invoice_engine.get_batch(batch_id)
+                return self.send_json({
+                    "ok": True,
+                    "valid_count": val_res.get("valid_count", 0),
+                    "invalid_count": val_res.get("invalid_count", 0),
+                    "results": results,
+                    "invoices": [_engine_invoice_to_ui(i) for i in bres.get("invoices", [])] if bres.get("ok") else None,
+                })
+
+            # 9b. Bulk Invoice Upload: Single Invoice Review / Save Draft / Approve / Skip
+            if path.startswith("/api/automation/invoices/") and path.endswith("/review"):
+                inv_id = path.split("/")[4]
+                batch_id = payload.get("session_id") or payload.get("batch_id")
+                if batch_id:
+                    ok_own, err_own = _check_invoice_belongs_and_editable(inv_id, batch_id, allow_posted=False)
+                    if not ok_own:
+                        return self.send_json({"ok": False, "error": err_own}, 400)
+                ctx = self.get_auth_context()
+                actor = ctx["user_id"] if ctx else "User"
+                if isinstance(payload.get("invoice"), dict):
+                    upd_res = invoice_engine.update_invoice(inv_id, _ui_invoice_to_engine_updates(payload["invoice"]), actor=actor)
+                    if not upd_res.get("ok"):
+                        return self.send_json(upd_res, 400)
+                action = str(payload.get("action") or "save_draft").strip().lower()
+                rev_res = invoice_engine.review_invoice(
+                    inv_id,
+                    action=action,
+                    actor=actor,
+                    note=str(payload.get("note") or ""),
+                    override_mismatch=bool(payload.get("override_mismatch", False)),
+                )
+                if not rev_res.get("ok"):
+                    return self.send_json(rev_res, 400)
+                return self.send_json({"ok": True, "invoice": _engine_invoice_to_ui(rev_res["invoice"])})
+
+            # 9c. Bulk Invoice Upload: Retry AI Extraction for a single invoice
+            if path.startswith("/api/automation/invoices/") and path.endswith("/retry-extract"):
+                inv_id = path.split("/")[4]
+                r_res = invoice_engine.retry_invoice_extraction(inv_id)
+                if not r_res.get("ok"):
+                    code = 429 if r_res.get("error_code") == "quota_exhausted" else 400
+                    return self.send_json(r_res, code)
+                return self.send_json({"ok": True, "invoice": _engine_invoice_to_ui(r_res["invoice"])})
+
+            # 10. Bulk Invoice Upload: Post Batch to Tally
+            if path == "/api/automation/invoices/post":
+                batch_id = payload.get("session_id") or payload.get("batch_id")
+                ui_invoices = payload.get("invoices", [])
+                if not batch_id:
+                    return self.send_json({"ok": False, "error": "session_id is required"}, 400)
+                ctx = self.get_auth_context()
+                actor = ctx["user_id"] if ctx else "User"
+                target_ids = []
+                for inv in ui_invoices:
+                    inv_id = inv.get("id") or inv.get("invoice_id")
+                    if inv_id:
+                        ok_own, err_own = _check_invoice_belongs_and_editable(inv_id, batch_id, allow_posted=True)
+                        if not ok_own:
+                            return self.send_json({"ok": False, "error": err_own}, 400)
+                        target_ids.append(inv_id)
+                        with db() as con:
+                            row = con.execute("SELECT posting_status FROM automation_invoices WHERE invoice_id = ?", (inv_id,)).fetchone()
+                        if row and str(row["posting_status"] or "").lower() != "posted":
+                            invoice_engine.update_invoice(inv_id, _ui_invoice_to_engine_updates(inv), actor=actor)
+                retry_failed = bool(payload.get("retry_failed", True))
+                allow_uncertain = bool(payload.get("allow_uncertain_retry", False))
+                post_res = invoice_engine.post_batch_to_tally(
+                    batch_id,
+                    retry_failed=retry_failed,
+                    allow_uncertain_retry=allow_uncertain,
+                    invoice_ids=target_ids or None,
+                )
+                if not post_res.get("ok") and not post_res.get("results"):
+                    return self.send_json(post_res)
+                results = []
+                for r in post_res.get("results", []):
+                    st = r.get("status") or ("posted" if r.get("ok") else "failed")
+                    is_ok = bool(r.get("ok") or st == "posted")
+                    results.append({
+                        "id": r.get("invoice_id"),
+                        "invoice_no": r.get("invoice_no"),
+                        "ok": is_ok,
+                        "status": st,
+                        "error": r.get("error", "")
+                    })
+                return self.send_json({
+                    "ok": bool(post_res.get("ok", False)),
+                    "posted_count": post_res.get("posted_count", 0),
+                    "failed_count": post_res.get("failed_count", 0),
+                    "uncertain_count": post_res.get("uncertain_count", 0),
+                    "results": results
+                })
+
+            # 10b. Bulk Invoice Upload: Create Missing Stock Items in Tally
+            if path == "/api/automation/invoices/create-stock-items":
+                company = str(payload.get("company_name") or "").strip()
+                items = payload.get("items", [])
+                allow_similar = bool(payload.get("allow_similar", True))
+                if not company:
+                    return self.send_json({"ok": False, "error": "Company name is required"}, 400)
+                if not (isinstance(items, list) and len(items) > 0 and all(isinstance(i, dict) for i in items)):
+                    return self.send_json({"ok": False, "error": "Items must be a non-empty list of objects"}, 400)
+                res = invoice_engine.create_stock_items_in_tally(company, items, allow_similar=allow_similar)
+                return self.send_json(res, 200 if res.get("ok") else 400)
+
+            # 10c. Bulk Invoice Upload: Create Party / Tax / Charge Ledger in Tally
+            if path == "/api/automation/invoices/create-ledger":
+                company = str(payload.get("company_name") or "").strip()
+                if not company:
+                    return self.send_json({"ok": False, "error": "Company name is required"}, 400)
+                res = invoice_engine.create_ledger_in_tally(company, payload)
+                return self.send_json(res, 200 if res.get("ok") else 400)
+
+            # 11. Vertical Balance Sheet: Fetch Comparative 2-FY Financials
+            def _format_vbs_response(raw_data: dict) -> dict:
+                cy_bs = raw_data["balance_sheet"]["cy"]
+                py_bs = raw_data["balance_sheet"]["py"]
+                cy_pl = raw_data["profit_and_loss"]["cy"]
+                py_pl = raw_data["profit_and_loss"]["py"]
+                cy_n = raw_data["notes"]["cy"]
+                py_n = raw_data["notes"]["py"]
+
+                bs_rows = [
+                    {"id": "h_eq", "label": "I. EQUITY AND LIABILITIES", "kind": "header", "side": "liabilities", "section": "eq"},
+                    {"id": "owners_capital", "label": "(1)(a) Owners' Capital Account", "note": "3", "kind": "item", "side": "liabilities", "section": "owners_funds", "current_fy": cy_bs.get("owners_capital", 0), "previous_fy": py_bs.get("owners_capital", 0)},
+                    {"id": "reserves_and_surplus", "label": "(1)(b) Reserves and Surplus", "note": "4", "kind": "item", "side": "liabilities", "section": "owners_funds", "current_fy": cy_bs.get("reserves_and_surplus", 0), "previous_fy": py_bs.get("reserves_and_surplus", 0)},
+                    {"id": "long_term_borrowings", "label": "(2)(a) Long-term Borrowings", "note": "5", "kind": "item", "side": "liabilities", "section": "ncl", "current_fy": cy_bs.get("long_term_borrowings", 0), "previous_fy": py_bs.get("long_term_borrowings", 0)},
+                    {"id": "deferred_tax_liabilities", "label": "(2)(b) Deferred Tax Liabilities (Net)", "note": "6", "kind": "item", "side": "liabilities", "section": "ncl", "current_fy": cy_bs.get("deferred_tax_liabilities", 0), "previous_fy": py_bs.get("deferred_tax_liabilities", 0)},
+                    {"id": "other_long_term_liabilities", "label": "(2)(c) Other Long-term Liabilities", "note": "7", "kind": "item", "side": "liabilities", "section": "ncl", "current_fy": cy_bs.get("other_long_term_liabilities", 0), "previous_fy": py_bs.get("other_long_term_liabilities", 0)},
+                    {"id": "long_term_provisions", "label": "(2)(d) Long-term Provisions", "note": "8", "kind": "item", "side": "liabilities", "section": "ncl", "current_fy": cy_bs.get("long_term_provisions", 0), "previous_fy": py_bs.get("long_term_provisions", 0)},
+                    {"id": "short_term_borrowings", "label": "(3)(a) Short-term Borrowings", "note": "5", "kind": "item", "side": "liabilities", "section": "cl", "current_fy": cy_bs.get("short_term_borrowings", 0), "previous_fy": py_bs.get("short_term_borrowings", 0)},
+                    {"id": "trade_payables", "label": "(3)(b) Trade Payables", "note": "9", "kind": "item", "side": "liabilities", "section": "cl", "current_fy": cy_bs.get("trade_payables", 0), "previous_fy": py_bs.get("trade_payables", 0)},
+                    {"id": "other_current_liabilities", "label": "(3)(c) Other Current Liabilities", "note": "10", "kind": "item", "side": "liabilities", "section": "cl", "current_fy": cy_bs.get("other_current_liabilities", 0), "previous_fy": py_bs.get("other_current_liabilities", 0)},
+                    {"id": "short_term_provisions", "label": "(3)(d) Short-term Provisions", "note": "8", "kind": "item", "side": "liabilities", "section": "cl", "current_fy": cy_bs.get("short_term_provisions", 0), "previous_fy": py_bs.get("short_term_provisions", 0)},
+                    {"id": "total_equity_and_liabilities", "label": "Total Equity and Liabilities", "kind": "total", "side": "liabilities", "section": "total", "current_fy": cy_bs.get("total_equity_and_liabilities", 0), "previous_fy": py_bs.get("total_equity_and_liabilities", 0)},
+
+                    {"id": "h_assets", "label": "II. ASSETS", "kind": "header", "side": "assets", "section": "assets"},
+                    {"id": "ppe_tangible", "label": "(1)(a)(i) Property, Plant & Equipment", "note": "11", "kind": "item", "side": "assets", "section": "nca", "current_fy": cy_bs.get("ppe_tangible", 0), "previous_fy": py_bs.get("ppe_tangible", 0)},
+                    {"id": "intangible_assets", "label": "(1)(a)(ii) Intangible Assets", "note": "11", "kind": "item", "side": "assets", "section": "nca", "current_fy": cy_bs.get("intangible_assets", 0), "previous_fy": py_bs.get("intangible_assets", 0)},
+                    {"id": "cwip", "label": "(1)(a)(iii) Capital Work-in-Progress", "note": "11", "kind": "item", "side": "assets", "section": "nca", "current_fy": cy_bs.get("cwip", 0), "previous_fy": py_bs.get("cwip", 0)},
+                    {"id": "non_current_investments", "label": "(1)(b) Non-current Investments", "note": "12", "kind": "item", "side": "assets", "section": "nca", "current_fy": cy_bs.get("non_current_investments", 0), "previous_fy": py_bs.get("non_current_investments", 0)},
+                    {"id": "deferred_tax_assets", "label": "(1)(c) Deferred Tax Assets (Net)", "note": "6", "kind": "item", "side": "assets", "section": "nca", "current_fy": cy_bs.get("deferred_tax_assets", 0), "previous_fy": py_bs.get("deferred_tax_assets", 0)},
+                    {"id": "long_term_loans_advances", "label": "(1)(d) Long-term Loans & Advances", "note": "13", "kind": "item", "side": "assets", "section": "nca", "current_fy": cy_bs.get("long_term_loans_advances", 0), "previous_fy": py_bs.get("long_term_loans_advances", 0)},
+                    {"id": "other_non_current_assets", "label": "(1)(e) Other Non-current Assets", "note": "14", "kind": "item", "side": "assets", "section": "nca", "current_fy": cy_bs.get("other_non_current_assets", 0), "previous_fy": py_bs.get("other_non_current_assets", 0)},
+                    {"id": "current_investments", "label": "(2)(a) Current Investments", "note": "12", "kind": "item", "side": "assets", "section": "ca", "current_fy": cy_bs.get("current_investments", 0), "previous_fy": py_bs.get("current_investments", 0)},
+                    {"id": "inventories", "label": "(2)(b) Inventories", "note": "15", "kind": "item", "side": "assets", "section": "ca", "current_fy": cy_bs.get("inventories", 0), "previous_fy": py_bs.get("inventories", 0)},
+                    {"id": "trade_receivables", "label": "(2)(c) Trade Receivables", "note": "16", "kind": "item", "side": "assets", "section": "ca", "current_fy": cy_bs.get("trade_receivables", 0), "previous_fy": py_bs.get("trade_receivables", 0)},
+                    {"id": "cash_and_bank", "label": "(2)(d) Cash and Bank Balances", "note": "17", "kind": "item", "side": "assets", "section": "ca", "current_fy": cy_bs.get("cash_and_bank", 0), "previous_fy": py_bs.get("cash_and_bank", 0)},
+                    {"id": "short_term_loans_advances", "label": "(2)(e) Short-term Loans & Advances", "note": "13", "kind": "item", "side": "assets", "section": "ca", "current_fy": cy_bs.get("short_term_loans_advances", 0), "previous_fy": py_bs.get("short_term_loans_advances", 0)},
+                    {"id": "other_current_assets", "label": "(2)(f) Other Current Assets", "note": "18", "kind": "item", "side": "assets", "section": "ca", "current_fy": cy_bs.get("other_current_assets", 0), "previous_fy": py_bs.get("other_current_assets", 0)},
+                    {"id": "total_assets", "label": "Total Assets", "kind": "total", "side": "assets", "section": "total", "current_fy": cy_bs.get("total_assets", 0), "previous_fy": py_bs.get("total_assets", 0)},
+                ]
+
+                pnl_rows = [
+                    {"id": "h_inc", "label": "INCOME", "kind": "header", "section": "income"},
+                    {"id": "revenue_from_operations", "label": "I. Revenue from Operations", "note": "19", "kind": "item", "section": "income", "current_fy": cy_pl.get("revenue_from_operations", 0), "previous_fy": py_pl.get("revenue_from_operations", 0)},
+                    {"id": "other_income", "label": "II. Other Income", "note": "20", "kind": "item", "section": "income", "current_fy": cy_pl.get("other_income", 0), "previous_fy": py_pl.get("other_income", 0)},
+                    {"id": "total_income", "label": "III. Total Income (I + II)", "kind": "total", "section": "income", "current_fy": cy_pl.get("total_income", 0), "previous_fy": py_pl.get("total_income", 0)},
+                    {"id": "h_exp", "label": "IV. EXPENSES", "kind": "header", "section": "expenses"},
+                    {"id": "cost_of_goods_sold", "label": "(a) Cost of Goods Sold / Purchases", "note": "21", "kind": "item", "section": "expenses", "current_fy": cy_pl.get("cost_of_goods_sold", 0), "previous_fy": py_pl.get("cost_of_goods_sold", 0)},
+                    {"id": "employee_benefits", "label": "(b) Employee Benefits Expense", "note": "22", "kind": "item", "section": "expenses", "current_fy": cy_pl.get("employee_benefits", 0), "previous_fy": py_pl.get("employee_benefits", 0)},
+                    {"id": "finance_costs", "label": "(c) Finance Costs", "note": "23", "kind": "item", "section": "expenses", "current_fy": cy_pl.get("finance_costs", 0), "previous_fy": py_pl.get("finance_costs", 0)},
+                    {"id": "depreciation", "label": "(d) Depreciation & Amortisation", "note": "24", "kind": "item", "section": "expenses", "current_fy": cy_pl.get("depreciation", 0), "previous_fy": py_pl.get("depreciation", 0)},
+                    {"id": "other_expenses", "label": "(e) Other Expenses", "note": "25", "kind": "item", "section": "expenses", "current_fy": cy_pl.get("other_expenses", 0), "previous_fy": py_pl.get("other_expenses", 0)},
+                    {"id": "total_expenses", "label": "Total Expenses", "kind": "total", "section": "expenses", "current_fy": cy_pl.get("total_expenses", 0), "previous_fy": py_pl.get("total_expenses", 0)},
+                    {"id": "period_net_profit", "label": "V. Profit / (Loss) for the Year", "kind": "total", "section": "profit", "current_fy": cy_pl.get("period_net_profit", 0), "previous_fy": py_pl.get("period_net_profit", 0)},
+                ]
+
+                notes_rows = []
+                for n_key, n_title in [
+                    ("note_3", "Note 3: Owners' Capital Account"),
+                    ("note_4", "Note 4: Reserves & Surplus"),
+                    ("note_5_lt", "Note 5(a): Long-term Borrowings"),
+                    ("note_5_st", "Note 5(b): Short-term Borrowings"),
+                    ("note_9", "Note 9: Trade Payables"),
+                    ("note_10", "Note 10: Other Current Liabilities"),
+                    ("note_15", "Note 15: Inventories"),
+                    ("note_16", "Note 16: Trade Receivables"),
+                    ("note_17", "Note 17: Cash and Bank Balances"),
+                    ("note_19", "Note 19: Revenue from Operations"),
+                    ("note_20", "Note 20: Other Income"),
+                    ("note_22", "Note 22: Employee Benefits Expense"),
+                    ("note_23", "Note 23: Finance Costs"),
+                    ("note_24", "Note 24: Depreciation & Amortisation"),
+                    ("note_25", "Note 25: Other Expenses"),
+                ]:
+                    cy_val = cy_n.get(n_key, {}).get("total", 0)
+                    py_val = py_n.get(n_key, {}).get("total", 0)
+                    notes_rows.append({"id": n_key, "label": n_title, "kind": "item", "current_fy": cy_val, "previous_fy": py_val})
+
+                return {
+                    "ok": True,
+                    "entity_name": raw_data.get("entity_name"),
+                    "cy_label": raw_data.get("cy_label"),
+                    "py_label": raw_data.get("py_label"),
+                    "balance_sheet": bs_rows,
+                    "profit_and_loss": pnl_rows,
+                    "notes": notes_rows,
+                    "ledger_mappings": raw_data.get("ledger_mappings", []),
+                    "available_heads": raw_data.get("available_heads", []),
+                    "unmapped_ledgers": raw_data.get("unmapped_ledgers", {}),
+                    "reconciliation_check": raw_data.get("reconciliation_check", {}),
+                }
+
+            if path == "/api/automation/vertical-bs/fetch":
+                cur = payload.get("current_fy") or {}
+                prev = payload.get("previous_fy") or {}
+                cy_comp = cur.get("company") or ""
+                cy_from = cur.get("from_date") or "2025-04-01"
+                cy_to = cur.get("to_date") or "2026-03-31"
+                py_comp = prev.get("company") or cy_comp
+                py_from = prev.get("from_date") or "2024-04-01"
+                py_to = prev.get("to_date") or "2025-03-31"
+                if not cy_comp:
+                    return self.send_json({"ok": False, "error": "Current FY Tally company is required"}, 400)
+
+                raw = vertical_bs_engine.fetch_comparative_financials(
+                    cy_company=cy_comp, cy_from=cy_from, cy_to=cy_to,
+                    py_company=py_comp, py_from=py_from, py_to=py_to
+                )
+                if not raw.get("ok"):
+                    return self.send_json(raw)
+
+                cache_key = f"{cy_comp}|{cy_from}|{cy_to}|{py_comp}|{py_from}|{py_to}"
+                _vbs_cache_set(cache_key, raw)
+                return self.send_json(_format_vbs_response(raw))
+
+            if path == "/api/automation/vertical-bs/remap":
+                cur = payload.get("current_fy") or {}
+                prev = payload.get("previous_fy") or {}
+                cy_comp = cur.get("company") or ""
+                cy_from = cur.get("from_date") or "2025-04-01"
+                cy_to = cur.get("to_date") or "2026-03-31"
+                py_comp = prev.get("company") or cy_comp
+                py_from = prev.get("from_date") or "2024-04-01"
+                py_to = prev.get("to_date") or "2025-03-31"
+                cache_key = f"{cy_comp}|{cy_from}|{cy_to}|{py_comp}|{py_from}|{py_to}"
+                raw_base = _vbs_cache_get(cache_key)
+                if not raw_base:
+                    raw_base = vertical_bs_engine.fetch_comparative_financials(
+                        cy_company=cy_comp or "Company", cy_from=cy_from, cy_to=cy_to,
+                        py_company=py_comp or cy_comp or "Company", py_from=py_from, py_to=py_to
+                    )
+                    if not raw_base.get("ok"):
+                        return self.send_json(raw_base)
+                    _vbs_cache_set(cache_key, raw_base)
+                remapped = vertical_bs_engine.apply_ledger_remapping(raw_base, payload.get("ledger_mappings") or {})
+                return self.send_json(_format_vbs_response(remapped))
+
+            # 12. Vertical Balance Sheet: Multi-Format Export (.xlsx, .pdf, .csv, .json)
+            if path == "/api/automation/vertical-bs/export":
+                cur = payload.get("current_fy") or {}
+                prev = payload.get("previous_fy") or {}
+                cy_comp = cur.get("company") or ""
+                cy_from = cur.get("from_date") or "2025-04-01"
+                cy_to = cur.get("to_date") or "2026-03-31"
+                py_comp = prev.get("company") or cy_comp
+                py_from = prev.get("from_date") or "2024-04-01"
+                py_to = prev.get("to_date") or "2025-03-31"
+                fmt = (payload.get("format") or "xlsx").strip().lower()
+
+                cache_key = f"{cy_comp}|{cy_from}|{cy_to}|{py_comp}|{py_from}|{py_to}"
+                raw_base = _vbs_cache_get(cache_key)
+                if not raw_base:
+                    raw_base = vertical_bs_engine.fetch_comparative_financials(
+                        cy_company=cy_comp or "Company", cy_from=cy_from, cy_to=cy_to,
+                        py_company=py_comp or cy_comp or "Company", py_from=py_from, py_to=py_to
+                    )
+                    if not raw_base.get("ok"):
+                        return self.send_json(raw_base)
+                    _vbs_cache_set(cache_key, raw_base)
+
+                import copy
+                if payload.get("ledger_mappings"):
+                    raw = vertical_bs_engine.apply_ledger_remapping(raw_base, payload.get("ledger_mappings"))
+                else:
+                    raw = copy.deepcopy(raw_base)
+                raw_snapshot = copy.deepcopy(raw)
+
+                # Apply any user overrides from the UI tables onto notes/balance_sheet/profit_and_loss
+                note_map = {
+                    "owners_capital": ("note_3", "total"),
+                    "reserves_and_surplus": ("note_4", "undistributed_surplus"),
+                    "long_term_borrowings": ("note_5_lt", "secured_other"),
+                    "deferred_tax_liabilities": ("note_6", "dtl"),
+                    "short_term_borrowings": ("note_5_st", "secured_other"),
+                    "other_long_term_liabilities": ("note_7", "others"),
+                    "long_term_provisions": ("note_8_lt", "other"),
+                    "short_term_provisions": ("note_8_st", "other"),
+                    "trade_payables": ("note_9", "others"),
+                    "other_current_liabilities": ("note_10", "other_payables"),
+                    "ppe_tangible": ("note_11", "tangible"),
+                    "intangible_assets": ("note_11", "intangible"),
+                    "cwip": ("note_11", "cwip"),
+                    "non_current_investments": ("note_12_nc", "other_non_current"),
+                    "deferred_tax_assets": ("note_6", "dta"),
+                    "current_investments": ("note_12_c", "other_current"),
+                    "long_term_loans_advances": ("note_13_lt", "other_loans_advances"),
+                    "short_term_loans_advances": ("note_13_st", "other_loans_advances"),
+                    "other_non_current_assets": ("note_14", "others"),
+                    "inventories": ("note_15", "stock_in_trade"),
+                    "trade_receivables": ("note_16", "less_6m"),
+                    "cash_and_bank": ("note_17", "bank_balances"),
+                    "other_current_assets": ("note_18", "other_current_assets"),
+                }
+
+                def _apply_note_override(n_dict, n_key, sub_key, new_val):
+                    if n_key == "note_3":
+                        old_tot = float(n_dict.get("total", 0))
+                        delta = round(new_val - old_tot, 2)
+                        if abs(delta) > 0.005:
+                            owners = n_dict.setdefault("owners", [])
+                            if owners:
+                                owners[0]["introduced"] = round(float(owners[0].get("introduced", 0)) + delta, 2)
+                                owners[0]["closing"] = round(float(owners[0].get("closing", 0)) + delta, 2)
+                            else:
+                                owners.append({"name": "Owners' Capital", "opening": 0.0, "introduced": round(new_val, 2), "withdrawals": 0.0, "closing": round(new_val, 2)})
+                            n_dict["total"] = round(new_val, 2)
+                        return
+                    if n_key == "note_6":
+                        old_v = float(n_dict.get(sub_key, 0))
+                        if abs(old_v - new_val) > 0.005:
+                            n_dict[sub_key] = round(new_val, 2)
+                            n_dict["net"] = round(float(n_dict.get("dtl", 0)) - float(n_dict.get("dta", 0)), 2)
+                        return
+                    if n_key == "note_11":
+                        if sub_key == "cwip":
+                            n_dict["cwip"] = round(new_val, 2)
+                        elif sub_key in ("tangible", "intangible"):
+                            sub_d = n_dict.get(sub_key)
+                            if isinstance(sub_d, dict):
+                                old_tot = float(sub_d.get("total", 0))
+                                delta = round(new_val - old_tot, 2)
+                                if abs(delta) > 0.005:
+                                    sub_d["others"] = round(float(sub_d.get("others", 0)) + delta, 2)
+                                    sub_d["total"] = round(new_val, 2)
+                        return
+                    tot_key = "total_cogs" if n_key == "note_21" else "total"
+                    cur_tot = float(n_dict.get(tot_key, 0))
+                    if abs(cur_tot - new_val) > 0.005:
+                        delta = round(new_val - cur_tot, 2)
+                        if sub_key != "total":
+                            n_dict[sub_key] = round(float(n_dict.get(sub_key, 0)) + delta, 2)
+                        n_dict[tot_key] = round(new_val, 2)
+
+                for row in (payload.get("balance_sheet") or []):
+                    rid = row.get("id")
+                    if rid in note_map and row.get("kind") == "item":
+                        n_key, sub_key = note_map[rid]
+                        for yr_key, ui_field in (("cy", "current_fy"), ("py", "previous_fy")):
+                            new_val = float(row.get(ui_field) or 0)
+                            raw.setdefault("balance_sheet", {}).setdefault(yr_key, {})[rid] = round(new_val, 2)
+                            n_dict = raw.get("notes", {}).get(yr_key, {}).get(n_key)
+                            if isinstance(n_dict, dict):
+                                _apply_note_override(n_dict, n_key, sub_key, new_val)
+                    elif rid in ("total_equity_and_liabilities", "total_assets") and row.get("kind") == "total":
+                        for yr_key, ui_field in (("cy", "current_fy"), ("py", "previous_fy")):
+                            raw.setdefault("balance_sheet", {}).setdefault(yr_key, {})[rid] = round(float(row.get(ui_field) or 0), 2)
+
+                pnl_map = {
+                    "revenue_from_operations": ("note_19", "sale_of_products"),
+                    "other_income": ("note_20", "other_non_operating"),
+                    "cost_of_goods_sold": ("note_21", "purchases"),
+                    "employee_benefits": ("note_22", "salaries_wages"),
+                    "finance_costs": ("note_23", "other_borrowing"),
+                    "depreciation": ("note_24", "tangible"),
+                    "other_expenses": ("note_25", "misc"),
+                }
+                for row in (payload.get("profit_and_loss") or []):
+                    rid = row.get("id")
+                    if rid in pnl_map and row.get("kind") == "item":
+                        n_key, sub_key = pnl_map[rid]
+                        for yr_key, ui_field in (("cy", "current_fy"), ("py", "previous_fy")):
+                            new_val = float(row.get(ui_field) or 0)
+                            raw.setdefault("profit_and_loss", {}).setdefault(yr_key, {})[rid] = round(new_val, 2)
+                            n_dict = raw.get("notes", {}).get(yr_key, {}).get(n_key)
+                            if isinstance(n_dict, dict):
+                                _apply_note_override(n_dict, n_key, sub_key, new_val)
+                    elif rid in ("total_income", "total_expenses", "period_net_profit") and row.get("kind") == "total":
+                        for yr_key, ui_field in (("cy", "current_fy"), ("py", "previous_fy")):
+                            raw.setdefault("profit_and_loss", {}).setdefault(yr_key, {})[rid] = round(float(row.get(ui_field) or 0), 2)
+
+                # Also apply any direct edits on the Notes Summary tab only when changed vs raw_snapshot
+                notes_default_sub = {v[0]: v[1] for v in list(note_map.values()) + list(pnl_map.values())}
+                overridden_note_years = set()
+                for row in (payload.get("balance_sheet") or []):
+                    rid = row.get("id")
+                    if rid in note_map and row.get("kind") == "item":
+                        n_key = note_map[rid][0]
+                        for yr_key, ui_field in (("cy", "current_fy"), ("py", "previous_fy")):
+                            orig_v = float(raw_snapshot.get("balance_sheet", {}).get(yr_key, {}).get(rid, 0))
+                            if abs(float(row.get(ui_field) or 0) - orig_v) > 0.005:
+                                overridden_note_years.add((n_key, yr_key))
+                for row in (payload.get("profit_and_loss") or []):
+                    rid = row.get("id")
+                    if rid in pnl_map and row.get("kind") == "item":
+                        n_key = pnl_map[rid][0]
+                        for yr_key, ui_field in (("cy", "current_fy"), ("py", "previous_fy")):
+                            orig_v = float(raw_snapshot.get("profit_and_loss", {}).get(yr_key, {}).get(rid, 0))
+                            if abs(float(row.get(ui_field) or 0) - orig_v) > 0.005:
+                                overridden_note_years.add((n_key, yr_key))
+
+                for nrow in (payload.get("notes") or []):
+                    n_key = nrow.get("id")
+                    if n_key in notes_default_sub:
+                        tot_k = "total_cogs" if n_key == "note_21" else ("net" if n_key == "note_6" else "total")
+                        for yr_key, ui_field in (("cy", "current_fy"), ("py", "previous_fy")):
+                            if (n_key, yr_key) in overridden_note_years:
+                                continue
+                            snap_dict = raw_snapshot.get("notes", {}).get(yr_key, {}).get(n_key)
+                            n_dict = raw.get("notes", {}).get(yr_key, {}).get(n_key)
+                            if isinstance(n_dict, dict) and isinstance(snap_dict, dict):
+                                orig_note_v = float(snap_dict.get(tot_k, 0))
+                                new_note_v = float(nrow.get(ui_field) or 0)
+                                if abs(new_note_v - orig_note_v) > 0.005:
+                                    _apply_note_override(n_dict, n_key, notes_default_sub[n_key], new_note_v)
+
+                for yr_key in ("cy", "py"):
+                    bs_yr = raw.get("balance_sheet", {}).get(yr_key, {})
+                    diff = round(float(bs_yr.get("total_equity_and_liabilities", 0)) - float(bs_yr.get("total_assets", 0)), 2)
+                    bs_yr["difference"] = diff
+                    bs_yr["is_balanced"] = abs(diff) <= 0.01
+
+                exp_res = vertical_bs_engine.export_vertical_bs(raw, fmt=fmt)
+                if not exp_res.get("ok"):
+                    return self.send_json(exp_res, 500)
+
+                fpath = Path(exp_res["file_path"])
+                b64_data = base64.b64encode(fpath.read_bytes()).decode("ascii")
+                # Clean up stale export artifacts older than 1 hour
+                try:
+                    cutoff = time.time() - 3600
+                    for old_f in fpath.parent.iterdir():
+                        if old_f.is_file() and old_f != fpath and old_f.stat().st_mtime < cutoff:
+                            old_f.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                return self.send_json({
+                    "ok": True,
+                    "filename": exp_res["filename"],
+                    "mime_type": exp_res.get("mime_type") or "application/octet-stream",
+                    "file_base64": b64_data,
+                })
 
             return self.send_json({"error": "Unknown Automation POST endpoint"}, 404)
         except Exception as e:
@@ -12918,6 +14570,10 @@ def stop_server():
     """Gracefully shuts down the backend server instance and cancels background timers."""
     global _SERVER_INSTANCE, _BACKGROUND_TIMERS, _BACKEND_STATE
     _BACKEND_STATE = "STOPPING"
+    try:
+        automation_engine.tally_client.terminate()
+    except Exception:
+        pass
     for timer in _BACKGROUND_TIMERS:
         try:
             timer.cancel()
@@ -12944,7 +14600,7 @@ class FastThreadingHTTPServer(ThreadingHTTPServer):
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-            sock.settimeout(20.0)
+            sock.settimeout(120.0)
         except Exception:
             pass
         return sock, addr

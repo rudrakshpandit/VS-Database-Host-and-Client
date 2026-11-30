@@ -23,6 +23,51 @@
   let retryAttempts = 0;
   const MAX_AUTO_RETRIES = 3;
   let allConversationsCache = [];
+  async function vsAiFetch(path, options = {}) {
+    const resolvedUrl = (window.TauriBridge && typeof window.TauriBridge.resolveApiUrl === 'function')
+      ? window.TauriBridge.resolveApiUrl(path)
+      : path;
+    const getTok = () => {
+      try {
+        return localStorage.getItem('vs-session-token') || sessionStorage.getItem('vs-session-token') || '';
+      } catch (_) {
+        return '';
+      }
+    };
+    const buildInit = () => {
+      const tok = getTok();
+      const hdrs = Object.assign(
+        {},
+        tok ? { 'X-VS-Session-Token': tok, 'Authorization': `Bearer ${tok}` } : {},
+        options.headers || {}
+      );
+      return Object.assign({ credentials: 'include' }, options, { headers: hdrs });
+    };
+
+    let resp = await fetch(resolvedUrl, buildInit());
+    if (resp.status === 401) {
+      // Attempt one silent session re-sync (auto-authenticates Host desktop loopback)
+      try {
+        const authUrl = (window.TauriBridge && typeof window.TauriBridge.resolveApiUrl === 'function')
+          ? window.TauriBridge.resolveApiUrl('/api/auth/status')
+          : '/api/auth/status';
+        const stResp = await fetch(authUrl, { credentials: 'include' });
+        if (stResp.ok) {
+          const stData = await stResp.json();
+          const newTok = stData && (stData.session_token || stData.token);
+          if (newTok) {
+            try {
+              localStorage.setItem('vs-session-token', newTok);
+              sessionStorage.setItem('vs-session-token', newTok);
+            } catch (_) {}
+            resp = await fetch(resolvedUrl, buildInit());
+          }
+        }
+      } catch (_) {}
+    }
+    return resp;
+  }
+
   let activeGenerationMode = null;
   let pendingClarificationSubmission = null;
 
@@ -585,7 +630,7 @@
     const modelPill = document.querySelector('#vs-ai-model-pill');
 
     try {
-      const resp = await fetch('/api/ai/health');
+      const resp = await vsAiFetch('/api/ai/health');
       const data = await resp.json();
       vsAiHealth = data;
 
@@ -594,8 +639,12 @@
       }
 
       if (text) {
-        if (data.has_api_key || data.has_oauth) {
-          text.textContent = (data.chunks_indexed || '2,506') + ' sections indexed';
+        if (resp.status === 401) {
+          text.textContent = 'Sign In Required';
+        } else if (data.has_api_key || data.has_oauth) {
+          text.textContent = data.runtime_online === false
+            ? 'Check VS AI Key'
+            : (data.chunks_indexed || '2,506') + ' sections indexed';
         } else {
           text.textContent = 'Configure VS AI Key';
         }
@@ -4367,7 +4416,7 @@
   // ------------------------------------------------------------
   // SETTINGS MODAL
   // ------------------------------------------------------------
-  function showSettingsModal() {
+  async function showSettingsModal() {
     const existing = document.querySelector('#modal-vs-ai-settings');
     if (existing) existing.remove();
 
@@ -4382,8 +4431,16 @@
         </div>
         <div>
           <p style="font-size:13px;color:#475569;margin-top:0;">
-            Enter your VS AI Cloud API key to enable high-speed statutory reasoning, deep context retrieval, and native document vision.
+            Enter your Gemini API key for VS AI reasoning, multimodal invoice OCR, and statutory intelligence.
           </p>
+
+          <div id="vs-ai-cfg-current-box" style="padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;margin-bottom:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <div>
+              <div style="font-size:12px;font-weight:700;color:#0f172a;">Connection Status: <span id="vs-ai-cfg-status-badge" style="color:#475569;">Checking...</span></div>
+              <div id="vs-ai-cfg-masked-row" style="font-size:11.5px;color:#64748b;margin-top:2px;">Checking saved key...</div>
+            </div>
+            <button type="button" class="vs-ai-tool-btn" id="btn-test-vs-ai-key" style="white-space:nowrap;">Test Saved Key</button>
+          </div>
 
           <div style="padding:12px 14px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:10px;margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;">
             <div>
@@ -4396,14 +4453,20 @@
           </div>
 
           <div class="vs-ai-form-group">
-            <label class="vs-ai-label">VS AI API Key</label>
-            <input type="password" class="vs-ai-input" id="cfg-vs-ai-key" placeholder="AIzaSy..." value="">
-            <div style="font-size:11px;color:#64748b;margin-top:4px;">Key is stored locally in your private office database.</div>
+            <label class="vs-ai-label">VS AI / Gemini API Key</label>
+            <input type="password" class="vs-ai-input" id="cfg-vs-ai-key" placeholder="Enter new key to configure or replace (AIzaSy...)" value="" autocomplete="off">
+            <div style="font-size:11px;color:#64748b;margin-top:4px;">Stored encrypted locally; the full key is never revealed after saving.</div>
           </div>
 
-          <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:20px;">
-            <button class="vs-ai-tool-btn" id="btn-cancel-settings">Cancel</button>
-            <button class="vs-ai-btn-primary" id="btn-save-vs-ai-key">Save & Connect</button>
+          <div id="vs-ai-cfg-feedback" style="display:none;margin-top:12px;padding:10px 12px;border-radius:8px;font-size:12.5px;line-height:1.4;"></div>
+
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:18px;">
+            <button type="button" class="vs-ai-tool-btn" id="btn-clear-vs-ai-key" style="color:#b91c1c;display:none;">Remove Key</button>
+            <div style="display:flex;gap:10px;margin-left:auto;">
+              <button type="button" class="vs-ai-tool-btn" id="btn-cancel-settings">Cancel</button>
+              <button type="button" class="vs-ai-tool-btn" id="btn-validate-vs-ai-key">Validate</button>
+              <button type="button" class="vs-ai-btn-primary" id="btn-save-vs-ai-key">Save & Connect</button>
+            </div>
           </div>
         </div>
       </div>
@@ -4411,32 +4474,194 @@
 
     document.body.appendChild(overlay);
 
+    const statusBadge = overlay.querySelector('#vs-ai-cfg-status-badge');
+    const maskedRow = overlay.querySelector('#vs-ai-cfg-masked-row');
+    const feedbackEl = overlay.querySelector('#vs-ai-cfg-feedback');
+    const clearBtn = overlay.querySelector('#btn-clear-vs-ai-key');
+    const keyInput = overlay.querySelector('#cfg-vs-ai-key');
+    const saveBtn = overlay.querySelector('#btn-save-vs-ai-key');
+    const validateBtn = overlay.querySelector('#btn-validate-vs-ai-key');
+    const testSavedBtn = overlay.querySelector('#btn-test-vs-ai-key');
+
+    const showFeedback = (msg, kind = 'info', withLoginBtn = false) => {
+      const palette = {
+        ok: { bg: 'rgba(16,185,129,0.12)', bd: 'rgba(16,185,129,0.3)', fg: '#047857' },
+        error: { bg: 'rgba(239,68,68,0.10)', bd: 'rgba(239,68,68,0.3)', fg: '#b91c1c' },
+        warn: { bg: 'rgba(245,158,11,0.14)', bd: 'rgba(245,158,11,0.35)', fg: '#92400e' },
+        info: { bg: 'rgba(37,99,235,0.08)', bd: 'rgba(37,99,235,0.22)', fg: '#1e40af' }
+      }[kind] || { bg: '#f1f5f9', bd: '#cbd5e1', fg: '#334155' };
+      feedbackEl.style.display = 'block';
+      feedbackEl.style.background = palette.bg;
+      feedbackEl.style.border = `1px solid ${palette.bd}`;
+      feedbackEl.style.color = palette.fg;
+      feedbackEl.textContent = msg;
+      if (withLoginBtn && typeof window.showAuthModal === 'function') {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'vs-ai-tool-btn';
+        btn.style.marginLeft = '10px';
+        btn.textContent = 'Sign In';
+        btn.addEventListener('click', () => {
+          overlay.remove();
+          window.showAuthModal('host-login');
+        });
+        feedbackEl.appendChild(btn);
+      }
+    };
+
+    const loadCurrentSettings = async () => {
+      try {
+        const resp = await vsAiFetch('/api/ai/settings');
+        const data = await resp.json().catch(() => ({}));
+        if (resp.status === 401) {
+          statusBadge.textContent = 'Session Required';
+          statusBadge.style.color = '#b91c1c';
+          maskedRow.textContent = 'Desktop session inactive.';
+          showFeedback(data.error || 'App session expired. Please sign in to VS Database.', 'error', true);
+          return;
+        }
+        if (!resp.ok) {
+          statusBadge.textContent = 'Error';
+          statusBadge.style.color = '#b91c1c';
+          showFeedback(data.error || 'Could not load AI settings.', 'error');
+          return;
+        }
+        if (data.has_api_key) {
+          statusBadge.textContent = data.status || 'Configured';
+          statusBadge.style.color = data.status === 'Ready' ? '#047857' : '#92400e';
+          maskedRow.textContent = `Saved Key: ${data.masked_key || '****'}`;
+          clearBtn.style.display = data.can_edit === false ? 'none' : 'inline-flex';
+          testSavedBtn.style.display = 'inline-flex';
+        } else if (data.has_oauth) {
+          statusBadge.textContent = 'OAuth Connected';
+          statusBadge.style.color = '#047857';
+          maskedRow.textContent = 'Using Google OAuth AI credentials';
+          testSavedBtn.style.display = 'inline-flex';
+        } else {
+          statusBadge.textContent = 'Key Required';
+          statusBadge.style.color = '#92400e';
+          maskedRow.textContent = 'No API key saved yet.';
+          testSavedBtn.style.display = 'none';
+          clearBtn.style.display = 'none';
+        }
+        if (data.can_edit === false) {
+          saveBtn.disabled = true;
+          showFeedback('Only the Host Administrator can update the workspace Gemini API key.', 'warn');
+        }
+      } catch (err) {
+        statusBadge.textContent = 'Offline';
+        statusBadge.style.color = '#b91c1c';
+        showFeedback('Failed to reach backend: ' + (err.message || 'Network error'), 'error');
+      }
+    };
+
     overlay.querySelector('.vs-ai-modal-close').addEventListener('click', () => overlay.remove());
     overlay.querySelector('#btn-cancel-settings').addEventListener('click', () => overlay.remove());
 
-    overlay.querySelector('#btn-save-vs-ai-key').addEventListener('click', async () => {
-      const keyVal = overlay.querySelector('#cfg-vs-ai-key').value.trim();
+    const runKeyTest = async (explicitKey) => {
+      showFeedback('Validating Gemini API connectivity...', 'info');
+      try {
+        const resp = await vsAiFetch('/api/ai/settings/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(explicitKey ? { api_key: explicitKey, gemini_api_key: explicitKey } : {})
+        });
+        const res = await resp.json().catch(() => ({}));
+        if (resp.status === 401) {
+          showFeedback(res.error || 'App session expired. Please sign in to VS Database.', 'error', true);
+          return false;
+        }
+        if (res.ok) {
+          statusBadge.textContent = 'Ready';
+          statusBadge.style.color = '#047857';
+          showFeedback(res.message || 'Gemini API key verified and working.', 'ok');
+          return true;
+        }
+        statusBadge.textContent = res.status || 'Validation Failed';
+        statusBadge.style.color = res.error_code === 'quota_exhausted' ? '#92400e' : '#b91c1c';
+        showFeedback(res.error || res.message || 'Validation failed.', res.error_code === 'quota_exhausted' ? 'warn' : 'error');
+        return false;
+      } catch (err) {
+        showFeedback('Network error testing API key: ' + (err.message || 'Request failed'), 'error');
+        return false;
+      }
+    };
+
+    testSavedBtn.addEventListener('click', async () => {
+      testSavedBtn.disabled = true;
+      await runKeyTest('');
+      testSavedBtn.disabled = false;
+    });
+
+    validateBtn.addEventListener('click', async () => {
+      const k = keyInput.value.trim();
+      validateBtn.disabled = true;
+      await runKeyTest(k);
+      validateBtn.disabled = false;
+    });
+
+    clearBtn.addEventListener('click', async () => {
+      clearBtn.disabled = true;
+      try {
+        const resp = await vsAiFetch('/api/ai/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'clear', clear_key: true })
+        });
+        const res = await resp.json().catch(() => ({}));
+        if (res.ok) {
+          showFeedback('Saved API key removed.', 'info');
+          checkVsAiStatus();
+          await loadCurrentSettings();
+        } else {
+          showFeedback(res.error || 'Could not remove API key.', 'error', resp.status === 401);
+        }
+      } catch (err) {
+        showFeedback('Request failed: ' + err.message, 'error');
+      } finally {
+        clearBtn.disabled = false;
+      }
+    });
+
+    saveBtn.addEventListener('click', async () => {
+      const keyVal = keyInput.value.trim();
       if (!keyVal) {
-        alert('Please enter a valid API Key.');
+        showFeedback('Please enter a valid Gemini API key.', 'warn');
         return;
       }
+      saveBtn.disabled = true;
+      showFeedback('Validating and saving API key...', 'info');
       try {
-        const resp = await fetch('/api/ai/settings', {
+        const resp = await vsAiFetch('/api/ai/settings', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ api_key: keyVal, gemini_api_key: keyVal })
         });
-        const res = await resp.json();
+        const res = await resp.json().catch(() => ({}));
+        if (resp.status === 401) {
+          showFeedback(res.error || 'App session expired. Please sign in to VS Database.', 'error', true);
+          return;
+        }
         if (res.ok) {
-          overlay.remove();
+          keyInput.value = '';
           checkVsAiStatus();
+          if (typeof window.showNativeToast === 'function') {
+            window.showNativeToast('VS AI API key validated and saved.', 'success');
+          }
+          overlay.remove();
         } else {
-          alert('Error saving settings: ' + (res.error || 'Failed'));
+          statusBadge.textContent = res.status || 'Validation Failed';
+          statusBadge.style.color = '#b91c1c';
+          showFeedback(res.error || 'Could not save API key.', res.error_code === 'quota_exhausted' ? 'warn' : 'error');
         }
       } catch (err) {
-        alert('Request failed: ' + err.message);
+        showFeedback('Network request failed: ' + err.message, 'error');
+      } finally {
+        saveBtn.disabled = false;
       }
     });
+
+    loadCurrentSettings();
   }
 
   // ------------------------------------------------------------

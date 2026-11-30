@@ -27,6 +27,9 @@
   // Ask Tally chat state
   let askTallySessionId = null;
   let askTallyMessages = [];
+  let askTallyBusy = false;
+  let companySwitchSeq = 0;
+  let txnFetchSeq = 0;
 
   // Synchronized inline Tally logo generator
   function tallyLogo(extraClass = '') {
@@ -186,9 +189,9 @@
             <p class="auto-subtitle">Deterministic accounting pipelines & AI-grounded Tally copilot</p>
           </div>
           <div class="auto-header-right">
-            <div class="pill tip" id="auto-header-status-pill" data-t="${tallyStatus.recovery_instruction || 'TallyPrime status'}">
+            <div class="pill tip" id="auto-header-status-pill" data-t="${escapeHtml(tallyStatus.recovery_instruction || 'TallyPrime status')}">
               <span class="auto-status-dot ${tallyStatus.tally_port_open ? '' : 'offline'}"></span>
-              <span>${tallyStatus.status_state || 'Tally Checking...'}</span>
+              <span>${escapeHtml(tallyStatus.status_state || 'Tally Checking...')}</span>
             </div>
           </div>
         </div>
@@ -232,7 +235,7 @@
 
     document.querySelector('#auto-btn-back-landing')?.addEventListener('click', () => {
       currentSubTab = 'landing';
-      renderAutomationWorkspace();
+      renderAutomationShell();
     });
 
     renderAutomationWorkspace();
@@ -242,12 +245,25 @@
     const body = document.querySelector('#auto-workspace-body');
     if (!body) return;
 
+    const extrasCtx = {
+      activeCompany,
+      availableCompanies,
+      loadCompaniesList,
+      tallyLogo,
+      escapeHtml,
+      formatCurrency
+    };
+
     if (currentSubTab === 'landing') {
       renderLandingPage(body);
     } else if (currentSubTab === 'import') {
       renderBankImportWorkflow(body);
     } else if (currentSubTab === 'ask-tally') {
       renderAskTallyChat(body);
+    } else if (currentSubTab === 'bulk-invoices' && window.VSBulkInvoice) {
+      window.VSBulkInvoice.render(body, extrasCtx);
+    } else if (currentSubTab === 'vertical-bs' && window.VSVerticalBS) {
+      window.VSVerticalBS.render(body, extrasCtx);
     }
   }
 
@@ -318,6 +334,64 @@
             </button>
           </div>
         </div>
+
+        <!-- Card C: Bulk Invoice Upload (Purchase & Sales) -->
+        <div class="auto-feature-card">
+          <div>
+            <div class="auto-feature-top">
+              <div class="auto-feature-icon">
+                <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="width:22px;height:22px;">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/>
+                </svg>
+              </div>
+              <div class="auto-feature-meta">
+                <h3>Bulk Invoice Upload</h3>
+                <p>Upload scanned photos, PDFs, Excel, or CSV bills. Extract line items via OCR, separate Purchase &amp; Sales flows, validate GST, and post to ${tallyLogo()}.</p>
+              </div>
+            </div>
+            <div style="font-size:12px;color:var(--tx2);display:flex;flex-direction:column;gap:5px;margin-bottom:16px;">
+              <span>Separate Purchase &amp; Sales modes (Item or Accounting Invoice)</span>
+              <span>OCR line-item extraction for scanned bills &amp; PDFs</span>
+              <span>GSTIN, Place of Supply &amp; CGST/SGST/IGST validation</span>
+            </div>
+          </div>
+          <div class="auto-feature-action">
+            <span style="font-size:12px;font-weight:500;color:var(--tx2);">4-Step Guided Wizard</span>
+            <button type="button" class="btn primary" id="auto-btn-open-bulk-invoices" style="display:inline-flex;align-items:center;gap:6px;">
+              Upload Invoices
+              <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Card D: Vertical Balance Sheet & P&L Generator -->
+        <div class="auto-feature-card">
+          <div>
+            <div class="auto-feature-top">
+              <div class="auto-feature-icon">
+                <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="width:22px;height:22px;">
+                  <rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="9" y1="21" x2="9" y2="9"/>
+                </svg>
+              </div>
+              <div class="auto-feature-meta">
+                <h3>Vertical Balance Sheet</h3>
+                <p>Auto-fetch comparative Current &amp; Previous Financial Year figures from ${tallyLogo()} into the official ICAI NCE Vertical Balance Sheet &amp; P&amp;L template.</p>
+              </div>
+            </div>
+            <div style="font-size:12px;color:var(--tx2);display:flex;flex-direction:column;gap:5px;margin-bottom:16px;">
+              <span>Dual Financial Year auto-fetch &amp; comparative Notes 1-25</span>
+              <span>Live BS tally check &amp; editable line-item overrides</span>
+              <span>Formula-preserving Official NCE Excel (.xlsx) export</span>
+            </div>
+          </div>
+          <div class="auto-feature-action">
+            <span style="font-size:12px;font-weight:500;color:var(--tx2);">Official NCE Format</span>
+            <button type="button" class="btn primary" id="auto-btn-open-vertical-bs" style="display:inline-flex;align-items:center;gap:6px;">
+              Open Generator
+              <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+            </button>
+          </div>
+        </div>
       </div>
     `;
 
@@ -336,6 +410,22 @@
       currentSubTab = 'ask-tally';
       renderAutomationShell();
       loadCompaniesList();
+    });
+
+    container.querySelector('#auto-btn-open-bulk-invoices')?.addEventListener('click', () => {
+      currentSubTab = 'bulk-invoices';
+      renderAutomationShell();
+      loadCompaniesList().then(() => {
+        if (currentSubTab === 'bulk-invoices') renderAutomationWorkspace();
+      });
+    });
+
+    container.querySelector('#auto-btn-open-vertical-bs')?.addEventListener('click', () => {
+      currentSubTab = 'vertical-bs';
+      renderAutomationShell();
+      loadCompaniesList().then(() => {
+        if (currentSubTab === 'vertical-bs') renderAutomationWorkspace();
+      });
     });
   }
 
@@ -410,6 +500,42 @@
   }
 
   let selectedBankLedger = '';
+  let pendingVoucherTypes = {};
+  let lastPostingOptions = { isEduMode: true, remapEdu: false, confirmedRemap: false };
+
+  function extractTallyError(rawErr) {
+    if (!rawErr) return 'Tally rejected voucher';
+    let text = rawErr;
+    if (typeof rawErr === 'string') {
+      const trimmed = rawErr.trim();
+      if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          text = Array.isArray(parsed) ? (parsed[0] || trimmed) : (parsed.error || parsed.message || trimmed);
+        } catch (_) {
+          text = trimmed;
+        }
+      }
+    } else if (Array.isArray(rawErr)) {
+      text = rawErr[0] || 'Tally rejected voucher';
+    }
+    text = String(text);
+    const lineErrMatch = text.match(/<LINEERROR[^>]*>([\s\S]*?)<\/LINEERROR>/i);
+    if (lineErrMatch && lineErrMatch[1]) {
+      return lineErrMatch[1].trim();
+    }
+    return text.replace(/<[^>]+>/g, '').trim() || 'Tally rejected voucher';
+  }
+
+  function resetFailedTransactionsState() {
+    if (!Array.isArray(sessionTransactions)) return;
+    sessionTransactions.forEach(t => {
+      if (t.posting_status === 'failed') {
+        t.posting_status = 'pending';
+        t.validation_errors = null;
+      }
+    });
+  }
 
   async function refreshBankAccountsDropdown(container, company) {
     const selectEl = container.querySelector('#auto-select-bank-ledger');
@@ -418,11 +544,12 @@
 
     if (!company) {
       selectEl.innerHTML = `<option value="">Please select a company first</option>`;
+      selectedBankLedger = '';
       return;
     }
 
     try {
-      const res = await api(`/api/automation/bank-accounts?company=${encodeURIComponent(company)}`);
+      const res = await api(`/api/automation/bank-accounts?company=${encodeURIComponent(company)}`, { timeout: 45000 });
       if (res && res.ok && res.bank_accounts && res.bank_accounts.length > 0) {
         selectEl.innerHTML = res.bank_accounts.map(b => `<option value="${escapeHtml(b)}">${escapeHtml(b)} (Bank Account)</option>`).join('') +
           `<option value="__custom__">+ Enter Custom Ledger Name...</option>`;
@@ -435,22 +562,32 @@
         if (hintEl) hintEl.textContent = `Found ${res.bank_accounts.length} bank account(s) in '${company}'.`;
       } else {
         const all = (res?.all_ledgers || []).map(l => typeof l === 'string' ? l : (l.name || l.Name)).filter(Boolean);
-        let opts = `<option value="Bank Account">Bank Account (Default)</option>`;
+        let opts = `<option value="">-- Select Bank Ledger from Tally --</option>`;
         if (all.length > 0) {
           opts += all.map(l => `<option value="${escapeHtml(l)}">${escapeHtml(l)}</option>`).join('');
         }
         opts += `<option value="__custom__">+ Enter Custom Ledger Name...</option>`;
         selectEl.innerHTML = opts;
-        selectedBankLedger = 'Bank Account';
-        if (hintEl) hintEl.textContent = `No dedicated bank groups detected; select from master ledgers or enter custom name.`;
+        if (selectedBankLedger && all.includes(selectedBankLedger)) {
+          selectEl.value = selectedBankLedger;
+        } else {
+          selectedBankLedger = '';
+          selectEl.value = '';
+        }
+        if (hintEl) {
+          hintEl.innerHTML = `<span style="color:var(--warn, #b45309);font-weight:500;">No bank accounts detected in '${escapeHtml(company)}'. Please select a bank ledger above, enter a custom name, or click Refresh Ledgers after creating one in Tally.</span>`;
+        }
       }
     } catch (e) {
       selectEl.innerHTML = `
-        <option value="Bank Account">Bank Account (Default)</option>
+        <option value="">-- Select Bank Ledger (Tally Query Failed) --</option>
         <option value="__custom__">+ Enter Custom Ledger Name...</option>
       `;
-      selectedBankLedger = 'Bank Account';
-      if (hintEl) hintEl.textContent = `Could not query Tally bank accounts: ${e.message}`;
+      selectedBankLedger = '';
+      selectEl.value = '';
+      if (hintEl) {
+        hintEl.innerHTML = `<span style="color:var(--neg, #b91c1c);">Could not query Tally bank accounts: ${escapeHtml(e.message)}. Select a custom ledger or click Refresh Ledgers.</span>`;
+      }
     }
 
     if (selectEl._glassDropdown) {
@@ -511,7 +648,12 @@
 
         <div class="auto-form-row">
           <div class="auto-form-group" style="width:100%;">
-            <label style="font-weight:600;">Bank Account Ledger in Tally *</label>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+              <label style="font-weight:600;margin:0;">Bank Account Ledger in Tally *</label>
+              <button type="button" class="btn secondary" id="auto-step1-btn-refresh-ledgers" style="font-size:11.5px;padding:3px 8px;display:inline-flex;align-items:center;gap:4px;" title="Fetch newly created ledgers from TallyPrime">
+                <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="width:12px;height:12px;"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg> Refresh Ledgers
+              </button>
+            </div>
             <div style="display:flex;gap:8px;align-items:center;">
               <select id="auto-select-bank-ledger" style="flex:1;">
                 <option value="">Fetching bank accounts from Tally...</option>
@@ -533,8 +675,33 @@
       </div>
     `;
 
-    // Populate bank accounts
-    await refreshBankAccountsDropdown(container, activeCompany);
+    // Populate company masters & bank accounts automatically when activeCompany is selected
+    if (activeCompany) {
+      await Promise.all([
+        loadCompanyMasters(activeCompany),
+        refreshBankAccountsDropdown(container, activeCompany)
+      ]);
+    } else {
+      await refreshBankAccountsDropdown(container, activeCompany);
+    }
+
+    container.querySelector('#auto-step1-btn-refresh-ledgers')?.addEventListener('click', async (e) => {
+      e.preventDefault();
+      const btn = e.currentTarget;
+      const svg = btn.querySelector('svg');
+      if (svg) svg.classList.add('auto-spin');
+      btn.disabled = true;
+      try {
+        await Promise.all([
+          loadCompanyMasters(activeCompany),
+          refreshBankAccountsDropdown(container, activeCompany)
+        ]);
+        showNativeToast(`Refreshed ledgers for '${activeCompany || 'Tally'}'`, 'success');
+      } finally {
+        if (svg) svg.classList.remove('auto-spin');
+        btn.disabled = false;
+      }
+    });
 
     container.querySelector('#auto-step1-btn-refresh-companies')?.addEventListener('click', (e) => {
       e.preventDefault();
@@ -547,14 +714,26 @@
     });
 
     container.querySelector('#auto-select-company')?.addEventListener('change', async (e) => {
-      activeCompany = e.target.value;
-      if (activeCompany) {
-        await api('/api/automation/select-company', {
-          method: 'POST',
-          body: JSON.stringify({ company_name: activeCompany })
-        });
-        await loadCompanyMasters(activeCompany);
-        await refreshBankAccountsDropdown(container, activeCompany);
+      const targetCompany = e.target.value;
+      activeCompany = targetCompany;
+      const mySeq = ++companySwitchSeq;
+      if (targetCompany) {
+        try {
+          const selRes = await api('/api/automation/select-company', {
+            method: 'POST',
+            body: JSON.stringify({ company_name: targetCompany })
+          });
+          if (mySeq !== companySwitchSeq) return;
+          if (selRes && selRes.ok === false) {
+            showNativeAlert(selRes.error || `Could not switch to '${targetCompany}'`, { type: 'warning' });
+          }
+          await loadCompanyMasters(targetCompany);
+          if (mySeq !== companySwitchSeq) return;
+          await refreshBankAccountsDropdown(container, targetCompany);
+        } catch (err) {
+          if (mySeq !== companySwitchSeq) return;
+          showNativeToast(`Company switch failed: ${err.message}`, 'error');
+        }
       }
     });
 
@@ -589,6 +768,18 @@
       selectedBankLedger = bankLedger;
       if (currentSessionData) {
         currentSessionData.bank_account_ledger = bankLedger;
+      }
+      if (currentSessionId) {
+        try {
+          await api('/api/automation/update-session', {
+            method: 'POST',
+            body: JSON.stringify({
+              session_id: currentSessionId,
+              bank_account_ledger: bankLedger,
+              financial_year: container.querySelector('#auto-select-fy')?.value || ''
+            })
+          });
+        } catch (_) {}
       }
       importStep = 2;
       renderAutomationWorkspace();
@@ -670,7 +861,14 @@
 
     try {
       const b64 = await fileToBase64(file);
-      const bankLedger = selectedBankLedger || document.querySelector('#auto-select-bank-ledger')?.value || 'Bank Account';
+      const bankLedger = selectedBankLedger || document.querySelector('#auto-select-bank-ledger')?.value || '';
+      if (!bankLedger || bankLedger === '__custom__') {
+        const existingPb = document.querySelector('.vs-progress-backdrop');
+        if (existingPb) existingPb.remove();
+        showNativeAlert('Please select or refresh the Bank Account Ledger from Tally in Step 1.', { type: 'warning' });
+        if (progressEl) progressEl.style.display = 'none';
+        return;
+      }
       const fy = document.querySelector('#auto-select-fy')?.value || '2026-27';
 
       const res = await api('/api/automation/upload-statement', {
@@ -694,6 +892,8 @@
 
       currentSessionId = res.session_id;
       currentSessionData = res;
+      selectedTxnIds.clear();
+      pendingVoucherTypes = {};
       if (pb) {
         await pb.finish(`Extracted ${res.transaction_count} transactions successfully!`, 'Extraction Complete');
       } else {
@@ -714,18 +914,23 @@
 
   async function fetchSessionTransactions() {
     if (!currentSessionId) return;
+    const mySeq = ++txnFetchSeq;
     try {
       const queryParams = new URLSearchParams({
         search: currentSearchQuery || '',
         direction: currentDirectionFilter || '',
-        status: currentStatusFilter || ''
+        status: currentStatusFilter || '',
+        limit: '2000'
       });
       const res = await api(`/api/automation/sessions/${currentSessionId}/transactions?${queryParams.toString()}`);
+      if (mySeq !== txnFetchSeq) return;
       if (res && res.ok) {
         sessionTransactions = res.transactions || [];
       }
     } catch (e) {
+      if (mySeq !== txnFetchSeq) return;
       console.error('Failed to fetch transactions:', e);
+      showNativeToast(`Could not load transactions: ${e.message}`, 'error');
     }
   }
 
@@ -774,6 +979,10 @@
               <option value="assigned" ${currentStatusFilter === 'assigned' ? 'selected' : ''}>Assigned (${assignedCount})</option>
               <option value="ai_assigned" ${currentStatusFilter === 'ai_assigned' ? 'selected' : ''}>AI Assigned (${aiAssignedCount})</option>
             </select>
+
+            <button type="button" class="btn secondary" id="auto-step3-btn-refresh-ledgers" title="Fetch newly created ledgers from TallyPrime" style="display:inline-flex;align-items:center;gap:6px;">
+              <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg>Refresh Ledgers
+            </button>
 
             <button type="button" class="btn secondary" id="auto-btn-ai-suggest" title="Suggest ledgers using VS AI" style="display:inline-flex;align-items:center;gap:6px;">
               <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/></svg>VS AI Suggest
@@ -866,6 +1075,8 @@
                             <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="width:12px;height:12px;margin-right:2px;vertical-align:-1px;display:inline-block;"><polyline points="20 6 9 17 4 12"/></svg>${escapeHtml(t.assigned_ledger)}
                           </span>
                           ${t.is_ai_assigned ? `<span class="auto-badge ai-assigned" style="font-size:10px;padding:2px 6px;">AI Assigned</span>` : ''}
+                          ${t.posting_status === 'posted' ? `<span class="auto-badge high" style="font-size:10px;padding:2px 6px;">Posted</span>` : ''}
+                          ${t.posting_status === 'failed' ? `<span class="auto-badge low" style="font-size:10px;padding:2px 6px;">Failed</span>` : ''}
                           <button type="button" class="btn secondary auto-btn-assign-single" data-id="${t.transaction_id}" style="padding:2px 6px;font-size:11px;display:inline-flex;align-items:center;" title="Change Ledger"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="width:11px;height:11px;"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg></button>
                         </div>
                       ` : `
@@ -876,8 +1087,25 @@
                           <button type="button" class="btn secondary auto-btn-assign-single" data-id="${t.transaction_id}" style="padding:2px 8px;font-size:11px;" title="Assign Ledger">Assign</button>
                         </div>
                       `}
+                      ${t.posting_status === 'failed' ? `
+                        <div class="auto-row-error" title="${escapeHtml(extractTallyError(t.validation_errors))}">
+                          ${escapeHtml(extractTallyError(t.validation_errors))}
+                        </div>
+                      ` : ''}
                     </td>
-                    <td><span class="auto-badge high">${t.assigned_voucher_type || 'Payment'}</span></td>
+                    <td>
+                      ${(() => {
+                        const curVch = pendingVoucherTypes[t.transaction_id] || t.assigned_voucher_type || (t.debit_amount > 0 ? 'Payment' : 'Receipt');
+                        return `
+                          <select class="auto-row-voucher-select" data-id="${t.transaction_id}" data-no-glass="true" title="Classify Voucher Type">
+                            <option value="Payment" ${curVch === 'Payment' ? 'selected' : ''}>Payment</option>
+                            <option value="Receipt" ${curVch === 'Receipt' ? 'selected' : ''}>Receipt</option>
+                            <option value="Contra" ${curVch === 'Contra' ? 'selected' : ''}>Contra</option>
+                            <option value="Journal" ${curVch === 'Journal' ? 'selected' : ''}>Journal</option>
+                          </select>
+                        `;
+                      })()}
+                    </td>
                     <td><span class="auto-badge ${(t.confidence_category || '').toLowerCase()}">${t.confidence_category || 'Unassigned'}</span></td>
                   </tr>
                 `;
@@ -906,10 +1134,16 @@
     let debounceTimer = null;
     searchInput?.addEventListener('input', (e) => {
       clearTimeout(debounceTimer);
+      const val = e.target.value;
       debounceTimer = setTimeout(async () => {
-        currentSearchQuery = e.target.value;
+        currentSearchQuery = val;
         await fetchSessionTransactions();
         renderStep3(container);
+        const restored = container.querySelector('#auto-tx-search');
+        if (restored) {
+          restored.focus();
+          try { restored.setSelectionRange(restored.value.length, restored.value.length); } catch (_) {}
+        }
       }, 250);
     });
 
@@ -1001,6 +1235,70 @@
       }
     });
 
+    // Refresh Ledgers from Tally
+    container.querySelector('#auto-step3-btn-refresh-ledgers')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      const svg = btn.querySelector('svg');
+      if (svg) svg.classList.add('auto-spin');
+      btn.disabled = true;
+      try {
+        await loadCompanyMasters(activeCompany);
+        const count = (availableMasters?.ledgers || []).length;
+        showNativeToast(`Refreshed ${count} ledgers from TallyPrime`, 'success');
+      } finally {
+        if (svg) svg.classList.remove('auto-spin');
+        btn.disabled = false;
+      }
+    });
+
+    // Per-row Voucher Type Selector
+    container.querySelectorAll('.auto-row-voucher-select').forEach(sel => {
+      sel.addEventListener('change', async (e) => {
+        const id = e.currentTarget.dataset.id;
+        const newVchType = e.currentTarget.value;
+        const txn = sessionTransactions.find(t => t.transaction_id === id);
+        if (!txn) return;
+
+        pendingVoucherTypes[id] = newVchType;
+        const prevVchType = txn.assigned_voucher_type;
+        txn.assigned_voucher_type = newVchType;
+
+        if (!txn.assigned_ledger) {
+          showNativeToast(`Voucher type set to ${newVchType} — assign a ledger to save`, 'info');
+          return;
+        }
+
+        try {
+          const res = await api('/api/automation/bulk-assign', {
+            method: 'POST',
+            body: JSON.stringify({
+              transaction_ids: [id],
+              ledger_name: txn.assigned_ledger,
+              voucher_type: newVchType,
+              save_as_rule: false,
+              company_name: activeCompany
+            })
+          });
+          if (res.ok) {
+            delete pendingVoucherTypes[id];
+            if (txn.posting_status === 'failed') {
+              txn.posting_status = 'pending';
+              txn.validation_errors = null;
+            }
+            showNativeToast(`Updated voucher type to ${newVchType}`, 'success');
+          } else {
+            txn.assigned_voucher_type = prevVchType;
+            e.currentTarget.value = prevVchType || 'Payment';
+            showNativeAlert(res.error || 'Failed to update voucher type', { type: 'error' });
+          }
+        } catch (err) {
+          txn.assigned_voucher_type = prevVchType;
+          e.currentTarget.value = prevVchType || 'Payment';
+          showNativeAlert(err.message, { type: 'error' });
+        }
+      });
+    });
+
     // VS AI Suggestions
     container.querySelector('#auto-btn-ai-suggest')?.addEventListener('click', async () => {
       const pb = (typeof showGlassProgressBar === 'function')
@@ -1064,7 +1362,7 @@
     // Assign Single Transaction
     container.querySelectorAll('.auto-btn-assign-single').forEach(btn => {
       btn.addEventListener('click', (e) => {
-        const id = e.target.dataset.id;
+        const id = e.currentTarget.dataset.id;
         openBulkAssignModal(container, [id]);
       });
     });
@@ -1080,14 +1378,18 @@
     });
 
     container.querySelector('#auto-step3-next')?.addEventListener('click', async () => {
-      // Validate before proceeding to Step 4
-      const val = await api(`/api/automation/sessions/${currentSessionId}/validate`);
-      if (!val.ok || !val.is_ready_for_posting) {
-        const errs = (val.validation_errors || []).join('\n• ');
-        showNativeAlert(`Validation notices:\n• ${errs}\n\nYou can still proceed to preview, but unresolved items must be addressed before posting.`, { type: 'warning' });
+      try {
+        // Validate before proceeding to Step 4
+        const val = await api(`/api/automation/sessions/${currentSessionId}/validate`);
+        if (!val.ok || !val.is_ready_for_posting) {
+          const errs = (val.validation_errors || []).join('\n• ');
+          showNativeAlert(`Validation notices:\n• ${errs}\n\nYou can still proceed to preview, but unresolved items must be addressed before posting.`, { type: 'warning' });
+        }
+        importStep = 4;
+        renderAutomationWorkspace();
+      } catch (e) {
+        showNativeAlert(`Validation check failed: ${e.message}`, { type: 'error' });
       }
-      importStep = 4;
-      renderAutomationWorkspace();
     });
 
     if (window.GlassUI && window.GlassUI.enhanceAllSelects) {
@@ -1120,6 +1422,9 @@
       return;
     }
 
+    const singleTxn = idsToAssign.length === 1 ? sessionTransactions.find(t => t.transaction_id === idsToAssign[0]) : null;
+    const prefillVoucherType = singleTxn ? (pendingVoucherTypes[singleTxn.transaction_id] || singleTxn.assigned_voucher_type || '') : '';
+
     const overlay = document.createElement('div');
     overlay.className = 'vs-native-alert-overlay';
     overlay.innerHTML = `
@@ -1141,13 +1446,24 @@
 
         <div class="auto-form-group" style="margin-bottom:12px;">
           <label style="font-weight:600;">Or Search / Type Ledger Name *</label>
-          <input type="text" id="auto-modal-ledger-input" list="auto-modal-ledgers-datalist" placeholder="Search or enter ledger name..." style="width:100%;" autofocus>
+          <input type="text" id="auto-modal-ledger-input" list="auto-modal-ledgers-datalist" placeholder="Search or enter ledger name..." style="width:100%;" value="${singleTxn && singleTxn.assigned_ledger ? escapeHtml(singleTxn.assigned_ledger) : ''}" autofocus>
           <datalist id="auto-modal-ledgers-datalist">
             ${masterLedgers.map(l => `<option value="${escapeHtml(l)}">`).join('')}
           </datalist>
           <div style="font-size:11.5px;color:var(--tx2);margin-top:4px;">
             Connected live to TallyPrime Accounts Master. Type to filter or choose from the dropdown above.
           </div>
+        </div>
+
+        <div class="auto-form-group" style="margin-bottom:12px;">
+          <label style="font-weight:600;">Voucher Type</label>
+          <select id="auto-modal-voucher-type" style="width:100%;padding:8px 10px;font-size:13px;border-radius:var(--r-sm);border:1px solid var(--line);">
+            <option value="" ${!prefillVoucherType ? 'selected' : ''}>Auto (Payment for Debit / Receipt for Credit)</option>
+            <option value="Payment" ${prefillVoucherType === 'Payment' ? 'selected' : ''}>Payment</option>
+            <option value="Receipt" ${prefillVoucherType === 'Receipt' ? 'selected' : ''}>Receipt</option>
+            <option value="Contra" ${prefillVoucherType === 'Contra' ? 'selected' : ''}>Contra (Cash / Inter-Bank)</option>
+            <option value="Journal" ${prefillVoucherType === 'Journal' ? 'selected' : ''}>Journal</option>
+          </select>
         </div>
 
         <div class="auto-form-group" style="margin-bottom:16px;">
@@ -1170,6 +1486,7 @@
 
     const selectEl = overlay.querySelector('#auto-modal-ledger-select');
     const inputEl = overlay.querySelector('#auto-modal-ledger-input');
+    const vchTypeEl = overlay.querySelector('#auto-modal-voucher-type');
 
     selectEl?.addEventListener('change', (e) => {
       if (e.target.value) {
@@ -1180,6 +1497,7 @@
     overlay.querySelector('#auto-modal-cancel').onclick = () => overlay.remove();
     overlay.querySelector('#auto-modal-confirm').onclick = async () => {
       const ledger = inputEl.value.trim();
+      const voucherType = vchTypeEl ? vchTypeEl.value : '';
       const saveRule = overlay.querySelector('#auto-modal-save-rule').checked;
       if (!ledger) {
         showNativeAlert('Please select or specify a Tally ledger name.');
@@ -1195,6 +1513,7 @@
           body: JSON.stringify({
             transaction_ids: idsToAssign,
             ledger_name: ledger,
+            voucher_type: voucherType || undefined,
             save_as_rule: saveRule,
             rule_pattern: currentSearchQuery || ledger,
             company_name: activeCompany
@@ -1202,6 +1521,7 @@
         });
 
         if (res.ok) {
+          idsToAssign.forEach(id => delete pendingVoucherTypes[id]);
           showNativeToast(`Assigned ${res.assigned_count} transactions!`, 'success');
           selectedTxnIds.clear();
           await fetchSessionTransactions();
@@ -1217,8 +1537,13 @@
 
   // STEP 4: Approval & Posting
   async function renderStep4(container) {
-    const valRes = await api(`/api/automation/sessions/${currentSessionId}/validate`);
-    const val = valRes.ok ? valRes : {};
+    let val = {};
+    try {
+      const valRes = await api(`/api/automation/sessions/${currentSessionId}/validate`);
+      val = valRes && valRes.ok ? valRes : {};
+    } catch (e) {
+      showNativeAlert(`Failed to validate session before posting: ${e.message}`, { type: 'error' });
+    }
     const vouchers = val.vouchers_preview || [];
 
     container.innerHTML = `
@@ -1409,87 +1734,102 @@
         if (!confirmed) return;
       }
 
-      const totalTarget = val.assigned_count || 0;
-      const pb = (typeof showGlassProgressBar === 'function')
-        ? showGlassProgressBar({
-            title: 'Posting Vouchers to TallyPrime',
-            subtitle: 'Processing verified transactions...',
-            initialPercent: 0
-          })
-        : null;
-
-      try {
-        let isDone = false;
-        let lastRes = null;
-        let verifiedCount = 0;
-
-        while (!isDone) {
-          const postRes = await api('/api/automation/post-vouchers', {
-            method: 'POST',
-            body: JSON.stringify({
-              session_id: currentSessionId,
-              batch_size: 50,
-              run_all: false,
-              is_educational_mode: isEduMode,
-              remap_edu_dates: remapEdu,
-              user_confirmed_remap: confirmedRemap
-            })
-          });
-
-          if (!postRes.ok) {
-            throw new Error(postRes.error || 'Posting failed.');
-          }
-
-          lastRes = postRes;
-          verifiedCount = postRes.verified_total || 0;
-          const totalSelected = postRes.total_selected || totalTarget;
-          const pct = Math.floor((100 * verifiedCount) / (totalSelected || 1));
-
-          if (pb) {
-            try {
-              if (typeof pb.update === 'function') {
-                pb.update(pct);
-              } else if (typeof pb.setPercent === 'function') {
-                pb.setPercent(pct);
-              }
-            } catch (uiErr) {
-              console.warn('[Automation] Progress bar UI update warning:', uiErr);
-            }
-          }
-
-          if (postRes.is_complete || postRes.batch_posted === 0) {
-            isDone = true;
-          }
-        }
-
-        const totalSelected = lastRes?.total_selected || totalTarget;
-        const failedTotal = lastRes?.failed_total || (totalSelected - verifiedCount);
-        const hasFailures = lastRes?.has_failures || failedTotal > 0;
-
-        if (pb && typeof pb.finish === 'function') {
-          try {
-            if (hasFailures) {
-              await pb.finish(`Posted ${verifiedCount} of ${totalSelected} vouchers (${failedTotal} failed)`, 'Posting Incomplete');
-            } else {
-              await pb.finish(`Posted ${verifiedCount} vouchers successfully!`, 'Posting Complete');
-            }
-          } catch (_) {}
-        }
-
-        if (verifiedCount === 0) {
-          renderFailureView(container, lastRes, val.company_name);
-        } else if (hasFailures || verifiedCount < totalSelected) {
-          renderPartialPostingView(container, lastRes, verifiedCount, failedTotal, val.company_name);
-        } else {
-          renderReconciliationView(container, lastRes?.reconciliation, verifiedCount, val.company_name);
-        }
-
-      } catch (e) {
-        const existingPb = document.querySelector('.vs-progress-backdrop');
-        if (existingPb) existingPb.remove();
-        showNativeAlert(`Posting failed: ${e.message}`, { type: 'error' });
-      }
+      await executeVoucherPosting(container, val.company_name, val.assigned_count || 0, {
+        isEduMode,
+        remapEdu,
+        confirmedRemap
+      });
     });
+  }
+
+  async function executeVoucherPosting(container, companyName, totalTarget, postingOpts) {
+    const { isEduMode = true, remapEdu = false, confirmedRemap = false, retryFailed = false } = postingOpts || {};
+    lastPostingOptions = { isEduMode, remapEdu, confirmedRemap };
+    resetFailedTransactionsState();
+
+    const pb = (typeof showGlassProgressBar === 'function')
+      ? showGlassProgressBar({
+          title: 'Posting Vouchers to TallyPrime',
+          subtitle: 'Processing verified transactions...',
+          initialPercent: 0
+        })
+      : null;
+
+    try {
+      let isDone = false;
+      let lastRes = null;
+      let verifiedCount = 0;
+      let shouldRetryFailed = Boolean(retryFailed);
+
+      while (!isDone) {
+        const postRes = await api('/api/automation/post-vouchers', {
+          method: 'POST',
+          body: JSON.stringify({
+            session_id: currentSessionId,
+            batch_size: 50,
+            run_all: false,
+            is_educational_mode: isEduMode,
+            remap_edu_dates: remapEdu,
+            user_confirmed_remap: confirmedRemap,
+            retry_failed: shouldRetryFailed
+          })
+        });
+        shouldRetryFailed = false;
+
+        if (!postRes.ok) {
+          throw new Error(postRes.error || 'Posting failed.');
+        }
+
+        lastRes = postRes;
+        verifiedCount = postRes.verified_total || 0;
+        const totalSelected = postRes.total_selected || totalTarget;
+        const pct = Math.floor((100 * verifiedCount) / (totalSelected || 1));
+
+        if (pb) {
+          try {
+            if (typeof pb.update === 'function') {
+              pb.update(pct);
+            } else if (typeof pb.setPercent === 'function') {
+              pb.setPercent(pct);
+            }
+          } catch (uiErr) {
+            console.warn('[Automation] Progress bar UI update warning:', uiErr);
+          }
+        }
+
+        if (postRes.is_complete || postRes.batch_posted === 0) {
+          isDone = true;
+        }
+      }
+
+      const totalSelected = lastRes?.total_selected ?? totalTarget;
+      const failedTotal = lastRes?.failed_total ?? Math.max(0, totalSelected - verifiedCount);
+      const hasFailures = Boolean(lastRes?.has_failures || failedTotal > 0);
+
+      if (pb && typeof pb.finish === 'function') {
+        try {
+          if (hasFailures) {
+            await pb.finish(`Posted ${verifiedCount} of ${totalSelected} vouchers (${failedTotal} failed)`, 'Posting Incomplete');
+          } else {
+            await pb.finish(`Posted ${verifiedCount} vouchers successfully!`, 'Posting Complete');
+          }
+        } catch (_) {}
+      }
+
+      await fetchSessionTransactions();
+
+      if (verifiedCount === 0) {
+        renderFailureView(container, lastRes, companyName);
+      } else if (hasFailures || verifiedCount < totalSelected) {
+        renderPartialPostingView(container, lastRes, verifiedCount, failedTotal, companyName);
+      } else {
+        renderReconciliationView(container, lastRes?.reconciliation, verifiedCount, companyName);
+      }
+    } catch (e) {
+      const existingPb = document.querySelector('.vs-progress-backdrop');
+      if (existingPb) existingPb.remove();
+      showNativeAlert(`Posting failed: ${e.message}`, { type: 'error' });
+    }
   }
 
   function renderFailureView(container, res, companyName) {
@@ -1512,7 +1852,7 @@
         </div>
 
         <div style="margin-top:16px;">
-          <h4 style="margin:0 0 8px 0;font-size:13px;font-weight:600;color:var(--tx);">Rejection Details:</h4>
+          <h4 style="margin:0 0 8px 0;font-size:13px;font-weight:600;color:var(--tx);">Rejection Details (Tally LINEERROR):</h4>
           <div class="auto-step4-table-wrap" style="max-height:260px;">
             <table class="auto-step4-table">
               <thead>
@@ -1522,7 +1862,7 @@
                   <th>Particulars</th>
                   <th>Debit (₹)</th>
                   <th>Credit (₹)</th>
-                  <th>Error Reason</th>
+                  <th>Tally Error Reason</th>
                 </tr>
               </thead>
               <tbody>
@@ -1537,8 +1877,8 @@
                     <td style="color:${t.credit_amount > 0 ? '#15803d' : 'inherit'};font-weight:600;">
                       ${t.credit_amount > 0 ? formatCurrency(t.credit_amount) : '-'}
                     </td>
-                    <td style="color:#b91c1c;font-size:12px;font-weight:500;">
-                      ${escapeHtml(t.error || 'Tally rejected voucher')}
+                    <td style="color:#b91c1c;font-size:12px;font-weight:500;white-space:normal;word-break:break-word;">
+                      ${escapeHtml(extractTallyError(t.error))}
                     </td>
                   </tr>
                 `).join('')}
@@ -1548,6 +1888,10 @@
         </div>
 
         <div style="display:flex;justify-content:flex-end;gap:12px;margin-top:18px;">
+          <button type="button" class="btn secondary" id="auto-btn-failure-retry-direct" style="display:inline-flex;align-items:center;gap:6px;">
+            <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg>
+            Retry Failed (${failedTxns.length})
+          </button>
           <button type="button" class="btn primary" id="auto-btn-failure-back" style="display:inline-flex;align-items:center;gap:6px;">
             <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
             Return to Review & Fix
@@ -1556,7 +1900,15 @@
       </div>
     `;
 
-    container.querySelector('#auto-btn-failure-back')?.addEventListener('click', () => {
+    container.querySelector('#auto-btn-failure-retry-direct')?.addEventListener('click', async () => {
+      await executeVoucherPosting(container, companyName, failedTxns.length, {
+        ...(lastPostingOptions || {}),
+        retryFailed: true
+      });
+    });
+
+    container.querySelector('#auto-btn-failure-back')?.addEventListener('click', async () => {
+      await fetchSessionTransactions();
       importStep = 3;
       renderAutomationWorkspace();
     });
@@ -1595,7 +1947,7 @@
                   <th>Particulars</th>
                   <th>Debit (₹)</th>
                   <th>Credit (₹)</th>
-                  <th>Tally Rejection Reason</th>
+                  <th>Tally Rejection Reason (LINEERROR)</th>
                 </tr>
               </thead>
               <tbody>
@@ -1610,8 +1962,8 @@
                     <td style="color:${t.credit_amount > 0 ? '#047857' : 'inherit'};font-weight:600;">
                       ${t.credit_amount > 0 ? formatCurrency(t.credit_amount) : '-'}
                     </td>
-                    <td style="color:#b91c1c;font-size:12px;font-weight:500;">
-                      ${escapeHtml(t.error || 'Tally rejected voucher')}
+                    <td style="color:#b91c1c;font-size:12px;font-weight:500;white-space:normal;word-break:break-word;">
+                      ${escapeHtml(extractTallyError(t.error))}
                     </td>
                   </tr>
                 `).join('')}
@@ -1650,6 +2002,10 @@
         ` : ''}
 
         <div style="display:flex;justify-content:flex-end;gap:12px;margin-top:16px;">
+          <button type="button" class="btn secondary" id="auto-btn-partial-retry-direct" style="display:inline-flex;align-items:center;gap:6px;">
+            <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg>
+            Retry Failed (${failedTxns.length})
+          </button>
           <button type="button" class="btn secondary" id="auto-btn-partial-retry" style="display:inline-flex;align-items:center;gap:6px;">
             <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px;"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
             Return to Review Table
@@ -1661,7 +2017,15 @@
       </div>
     `;
 
-    container.querySelector('#auto-btn-partial-retry')?.addEventListener('click', () => {
+    container.querySelector('#auto-btn-partial-retry-direct')?.addEventListener('click', async () => {
+      await executeVoucherPosting(container, companyName, failedTxns.length, {
+        ...(lastPostingOptions || {}),
+        retryFailed: true
+      });
+    });
+
+    container.querySelector('#auto-btn-partial-retry')?.addEventListener('click', async () => {
+      await fetchSessionTransactions();
       importStep = 3;
       renderAutomationWorkspace();
     });
@@ -1788,7 +2152,7 @@
             </span>
             <div>
               <div style="font-weight:600;font-size:14px;color:var(--tx);display:flex;align-items:center;gap:4px;">Ask ${tallyLogo()} · Read-Only Copilot</div>
-              <div style="font-size:11.5px;color:var(--tx2);" id="auto-chat-company-title">Company: <b>${activeCompany || 'Default Company'}</b></div>
+              <div style="font-size:11.5px;color:var(--tx2);" id="auto-chat-company-title">Company: <b>${escapeHtml(activeCompany || 'Default Company')}</b></div>
             </div>
           </div>
           <div>
@@ -1817,7 +2181,7 @@
 
         <!-- Chat Input Bar -->
         <div class="auto-chat-input-bar">
-          <input type="text" id="auto-chat-input" placeholder="Ask a question about ${activeCompany || 'accounts'}..." autofocus>
+          <input type="text" id="auto-chat-input" placeholder="Ask a question about ${escapeHtml(activeCompany || 'accounts')}..." autofocus>
           <button type="button" class="btn primary" id="auto-chat-send" style="border-radius:8px;padding:8px 18px;">
             Send
           </button>
@@ -1830,15 +2194,16 @@
     const msgList = container.querySelector('#auto-chat-msg-list');
 
     const handleSend = async () => {
+      if (askTallyBusy) return;
       const q = inputEl.value.trim();
       if (!q) return;
+      askTallyBusy = true;
+      sendBtn.disabled = true;
       inputEl.value = '';
 
       askTallyMessages.push({ sender: 'user', content: q });
-      renderChatMessages(msgList);
-
-      // Loading bubble
-      askTallyMessages.push({ sender: 'assistant', content: '<span class="auto-chat-loading"><svg class="i auto-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;margin-right:6px;vertical-align:-2px;"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>Retrieving live data from TallyPrime...</span>' });
+      const loadingMsg = { sender: 'assistant', isRawHtml: true, content: '<span class="auto-chat-loading"><svg class="i auto-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;margin-right:6px;vertical-align:-2px;"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>Retrieving live data from TallyPrime...</span>' };
+      askTallyMessages.push(loadingMsg);
       renderChatMessages(msgList);
 
       try {
@@ -1851,15 +2216,21 @@
           })
         });
 
-        askTallyMessages.pop(); // Remove loading bubble
+        const loadIdx = askTallyMessages.indexOf(loadingMsg);
+        if (loadIdx !== -1) askTallyMessages.splice(loadIdx, 1);
+
         if (res.ok) {
           askTallyMessages.push({ sender: 'assistant', content: res.response_markdown || 'No data found.' });
         } else {
-          askTallyMessages.push({ sender: 'assistant', content: `<span style="display:inline-flex;align-items:center;gap:6px;color:var(--er);"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>Error: ${res.error}</span>` });
+          askTallyMessages.push({ sender: 'assistant', isRawHtml: true, content: `<span style="display:inline-flex;align-items:center;gap:6px;color:var(--er);"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>Error: ${escapeHtml(res.error || 'Unknown error')}</span>` });
         }
       } catch (e) {
-        askTallyMessages.pop();
-        askTallyMessages.push({ sender: 'assistant', content: `<span style="display:inline-flex;align-items:center;gap:6px;color:var(--er);"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>Request error: ${e.message}</span>` });
+        const loadIdx = askTallyMessages.indexOf(loadingMsg);
+        if (loadIdx !== -1) askTallyMessages.splice(loadIdx, 1);
+        askTallyMessages.push({ sender: 'assistant', isRawHtml: true, content: `<span style="display:inline-flex;align-items:center;gap:6px;color:var(--er);"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>Request error: ${escapeHtml(e.message || 'Network error')}</span>` });
+      } finally {
+        askTallyBusy = false;
+        sendBtn.disabled = false;
       }
 
       renderChatMessages(msgList);
@@ -1883,7 +2254,7 @@
     if (!listEl) return;
     listEl.innerHTML = askTallyMessages.map(m => `
       <div class="auto-chat-bubble ${m.sender}">
-        ${m.sender === 'assistant' ? formatMarkdownSimple(m.content) : escapeHtml(m.content)}
+        ${m.sender === 'assistant' ? (m.isRawHtml ? m.content : formatMarkdownSimple(m.content)) : escapeHtml(m.content)}
       </div>
     `).join('');
     listEl.scrollTop = listEl.scrollHeight;

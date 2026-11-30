@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#eef2ff" />
+  <title>VS Capture — Mobile Bill Upload</title>
+  <link rel="icon" href="/favicon.ico" />
+  <style>
+    :root {
+      --tx: #0f172a; --tx2: #475569;
+      --glass: rgba(255, 255, 255, 0.62); --glass2: rgba(255, 255, 255, 0.80);
+      --bd: rgba(255, 255, 255, 0.75); --line: rgba(15, 23, 42, 0.10);
+      --pri: linear-gradient(135deg, #2563eb, #7c3aed); --pc: #4338ca;
+      --ok: #047857; --okb: rgba(16, 185, 129, 0.15);
+      --wn: #92400e; --wnb: rgba(245, 158, 11, 0.20);
+      --er: #b91c1c; --erb: rgba(239, 68, 68, 0.13);
+      --sh: 0 10px 40px rgba(49, 46, 129, 0.14);
+      --bgA: #c7d2fe; --bgB: #e9d5ff; --bgC: #bae6fd; --bgD: #eef2ff;
+      --radius: 20px; --ease: cubic-bezier(.22, 1, .36, 1);
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 100%; font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; color: var(--tx); -webkit-tap-highlight-color: transparent; }
+    body {
+      background: radial-gradient(90% 60% at 10% 0%, var(--bgA), transparent 70%), radial-gradient(85% 55% at 95% 10%, var(--bgB), transparent 70%), radial-gradient(80% 60% at 50% 100%, var(--bgC), transparent 75%), var(--bgD);
+      padding: max(14px, env(safe-area-inset-top)) 14px max(24px, env(safe-area-inset-bottom));
+    }
+    .wrap { max-width: 520px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+    .glass { background: var(--glass); border: 1px solid var(--bd); border-radius: var(--radius); box-shadow: var(--sh); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); }
+    @supports not (backdrop-filter: blur(1px)) { .glass { background: var(--glass2); } }
+    .hdr { padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; }
+    .hdr-top, .meta-row, .sec-hd, .st-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .hdr-top, .sec-hd { justify-content: space-between; }
+    .brand { font-size: 12px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--pc); }
+    .timer { font-variant-numeric: tabular-nums; font-size: 13px; font-weight: 700; padding: 4px 10px; border-radius: 9999px; background: var(--glass2); border: 1px solid var(--bd); }
+    .timer.warn { background: var(--wnb); color: var(--wn); border-color: rgba(245, 158, 11, 0.35); }
+    .company { margin: 0; font-size: 19px; font-weight: 700; line-height: 1.25; word-break: break-word; }
+    .badge { display: inline-flex; align-items: center; font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 9999px; background: rgba(67, 56, 202, 0.11); color: var(--pc); }
+    .sub { font-size: 12px; color: var(--tx2); }
+    .actions, .app, .list { display: flex; flex-direction: column; gap: 10px; }
+    .actions { padding: 14px; }
+    .app { gap: 12px; }
+    .btn {
+      display: flex; align-items: center; justify-content: center; gap: 10px; width: 100%; border-radius: 15px;
+      font-size: 15px; font-weight: 700; cursor: pointer; user-select: none; touch-action: manipulation;
+      transition: transform 140ms var(--ease); text-decoration: none;
+    }
+    .btn:active { transform: scale(0.98); }
+    .btn.pri { min-height: 56px; padding: 12px 16px; background: var(--pri); color: #fff; border: 0; box-shadow: 0 8px 22px rgba(37, 99, 235, 0.28); }
+    .btn.sec { min-height: 46px; padding: 10px 14px; background: var(--glass2); color: var(--tx); border: 1px solid var(--bd); }
+    .vh { position: fixed; left: -9999px; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+    .sec-hd { padding: 2px 4px; font-size: 13px; font-weight: 700; color: var(--tx2); }
+    .item { background: var(--glass2); border: 1px solid var(--bd); border-radius: 16px; padding: 10px; box-shadow: 0 4px 16px rgba(49, 46, 129, 0.08); display: flex; align-items: center; gap: 10px; }
+    .thumb { width: 54px; height: 54px; border-radius: 11px; flex: none; object-fit: cover; background: rgba(15, 23, 42, 0.06); border: 1px solid var(--line); display: flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 800; color: var(--pc); }
+    .info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+    .fname { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .pill { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 9999px; }
+    .pill.wait { background: var(--wnb); color: var(--wn); }
+    .pill.ok { background: var(--okb); color: var(--ok); }
+    .pill.err { background: var(--erb); color: var(--er); }
+    .spin { width: 11px; height: 11px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: sp .7s linear infinite; display: inline-block; }
+    @keyframes sp { to { transform: rotate(360deg); } }
+    .retry { border: 1px solid rgba(185, 28, 28, 0.25); background: #fff; color: var(--er); border-radius: 9999px; font-size: 11px; font-weight: 700; padding: 4px 10px; cursor: pointer; touch-action: manipulation; }
+    .del { flex: none; width: 42px; height: 42px; border-radius: 12px; border: 1px solid rgba(185, 28, 28, 0.18); background: var(--erb); color: var(--er); font-size: 17px; font-weight: 700; display: flex; align-items: center; justify-content: center; cursor: pointer; touch-action: manipulation; }
+    .del:disabled { opacity: 0.45; cursor: default; }
+    .empty { padding: 20px 14px; text-align: center; font-size: 13px; color: var(--tx2); }
+    .exp { padding: 26px 20px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px; margin-top: 28px; }
+    .exp-ico { width: 52px; height: 52px; border-radius: 16px; background: var(--erb); color: var(--er); display: flex; align-items: center; justify-content: center; }
+    .exp h2 { margin: 0; font-size: 19px; }
+    .exp p { margin: 0; font-size: 14px; color: var(--tx2); line-height: 1.5; max-width: 340px; }
+    .hide { display: none !important; }
+    svg.i { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <section id="loadingCard" class="glass empty">Validating capture session…</section>
+    <section id="expiredCard" class="glass exp hide" aria-live="polite">
+      <div class="exp-ico"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></div>
+      <h2>Session Expired / Invalid</h2>
+      <p id="expiredMsg">This mobile capture link has expired or been closed on your PC. Please scan a fresh QR code from the PC app to continue.</p>
+    </section>
+    <div id="app" class="app hide">
+      <header class="glass hdr">
+        <div class="hdr-top"><span class="brand">VS Mobile Capture</span><span id="timerPill" class="timer">--:--</span></div>
+        <h1 id="companyName" class="company">Loading…</h1>
+        <div class="meta-row"><span id="billBadge" class="badge">Invoice</span><span class="sub">Photos upload straight to your PC</span></div>
+      </header>
+      <section class="glass actions">
+        <label for="camInput" class="btn pri" role="button" tabindex="0">
+          <svg class="i" viewBox="0 0 24 24"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+          <span>Take Bill Photo (Instant Upload)</span>
+        </label>
+        <label for="galInput" class="btn sec" role="button" tabindex="0">
+          <svg class="i" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+          <span>Select Gallery / PDFs</span>
+        </label>
+        <input id="camInput" class="vh" type="file" accept="image/*" capture="environment" />
+        <input id="galInput" class="vh" type="file" accept="image/*,.pdf" multiple />
+      </section>
+      <div class="sec-hd"><span id="countLbl">Captured Bills (0)</span><span id="syncLbl" class="sub">Live sync</span></div>
+      <section id="list" class="list"><div id="emptyHint" class="glass empty">Tap <strong>Take Bill Photo</strong> above. Each bill uploads immediately—no waiting.</div></section>
+    </div>
+  </main>
+  <script>
+    (() => {
+      const token = (new URLSearchParams(location.search).get('t') || '').trim();
+      const $ = (id) => document.getElementById(id);
+      const mk = (tag, cls, txt) => { const n = document.createElement(tag); if (cls) n.className = cls; if (txt != null) n.textContent = txt; return n; };
+      const api = '/api/automation/invoices';
+      const items = [];
+      let expiresAtMs = 0, expired = false, seq = 0, timerId = null, syncId = null;
+
+      function showExpired(msg) {
+        expired = true; clearInterval(timerId); clearInterval(syncId);
+        $('loadingCard').classList.add('hide'); $('app').classList.add('hide');
+        if (msg) $('expiredMsg').textContent = msg;
+        $('expiredCard').classList.remove('hide');
+        $('camInput').disabled = $('galInput').disabled = true;
+      }
+
+      function updateTimer() {
+        if (!expiresAtMs || expired) return;
+        const sec = Math.max(0, Math.ceil((expiresAtMs - Date.now()) / 1000));
+        const pill = $('timerPill');
+        pill.textContent = String(Math.floor(sec / 60)).padStart(2, '0') + ':' + String(sec % 60).padStart(2, '0');
+        pill.classList.toggle('warn', sec <= 120);
+        if (sec <= 0) showExpired('Your capture session timer ran out. Please scan a fresh QR code from your PC.');
+      }
+
+      function parseExpiry(d) {
+        const raw = d.expires_at ?? d.expiresAt;
+        if (typeof raw === 'number') return raw < 1e12 ? raw * 1000 : raw;
+        if (typeof raw === 'string' && raw) { const p = Date.parse(raw); if (!Number.isNaN(p)) return p; }
+        const ttl = Number(d.remaining_seconds ?? d.ttl_seconds ?? 0);
+        return ttl > 0 ? Date.now() + ttl * 1000 : 0;
+      }
+
+      function updateCount() {
+        const onPc = items.filter((it) => it.status === 'ok').length;
+        $('countLbl').textContent = `Captured Bills (${onPc} on PC)`;
+        $('emptyHint').classList.toggle('hide', items.length > 0);
+      }
+
+      function renderItem(it) {
+        if (!it.el) { it.el = mk('article', 'item'); $('list').prepend(it.el); }
+        it.el.replaceChildren();
+        if (it.previewUrl) {
+          const img = mk('img', 'thumb'); img.src = it.previewUrl; img.alt = it.filename; it.el.appendChild(img);
+        } else {
+          it.el.appendChild(mk('div', 'thumb', (it.mimeType || '').includes('pdf') ? 'PDF' : 'FILE'));
+        }
+        const info = mk('div', 'info'), stRow = mk('div', 'st-row');
+        info.appendChild(mk('div', 'fname', it.filename));
+        if (it.status === 'uploading') {
+          const pill = mk('span', 'pill wait'); pill.append(mk('span', 'spin'), document.createTextNode('Sending to PC…')); stRow.appendChild(pill);
+        } else if (it.status === 'ok') {
+          stRow.appendChild(mk('span', 'pill ok', it.removing ? 'Removing…' : 'On PC ✓'));
+        } else {
+          stRow.appendChild(mk('span', 'pill err', it.error || 'Upload failed'));
+          if (it.file && !it.removing) {
+            const r = mk('button', 'retry', 'Retry'); r.type = 'button'; r.onclick = () => uploadItem(it); stRow.appendChild(r);
+          }
+        }
+        info.appendChild(stRow);
+        const del = mk('button', 'del', '✕');
+        del.type = 'button'; del.disabled = it.removing; del.setAttribute('aria-label', `Cancel and remove ${it.filename}`);
+        del.onclick = () => removeItem(it);
+        it.el.append(info, del);
+        updateCount();
+      }
+
+      function dropLocal(it) {
+        const i = items.indexOf(it); if (i !== -1) items.splice(i, 1);
+        if (it.previewUrl) { URL.revokeObjectURL(it.previewUrl); it.previewUrl = null; }
+        if (it.el) it.el.remove();
+        updateCount();
+      }
+
+      const readB64 = (blob) => new Promise((res, rej) => {
+        const r = new FileReader();
+        r.onload = () => { const s = String(r.result || ''), i = s.indexOf(','); res(i >= 0 ? s.slice(i + 1) : s); };
+        r.onerror = () => rej(new Error('Could not read file'));
+        r.readAsDataURL(blob);
+      });
+
+      const loadImg = (url) => new Promise((res, rej) => {
+        const img = new Image(); img.onload = () => res(img); img.onerror = () => rej(new Error('Invalid image')); img.src = url;
+      });
+
+      async function preparePayload(file, previewUrl) {
+        const name = file.name || '';
+        let resolvedMime = (file.type || '').toLowerCase();
+        if (!resolvedMime) {
+          if (/\.png$/i.test(name)) resolvedMime = 'image/png';
+          else if (/\.webp$/i.test(name)) resolvedMime = 'image/webp';
+          else if (/\.jpe?g$/i.test(name)) resolvedMime = 'image/jpeg';
+        }
+        const isImg = (file.type || '').startsWith('image/') || /\.(png|jpe?g|webp|heic|heif|bmp|gif)$/i.test(name);
+        const isStandardImg = resolvedMime === 'image/jpeg' || resolvedMime === 'image/png' || resolvedMime === 'image/webp';
+        const needsConvert = isImg && !isStandardImg;
+        if (isImg && (needsConvert || file.size >= 400 * 1024)) {
+          try {
+            const img = await loadImg(previewUrl);
+            const w = img.naturalWidth || img.width, h = img.naturalHeight || img.height, maxD = Math.max(w, h);
+            if (needsConvert || maxD > 2200) {
+              const s = maxD > 2200 ? (2200 / maxD) : 1, c = document.createElement('canvas');
+              c.width = Math.max(1, Math.round(w * s)); c.height = Math.max(1, Math.round(h * s));
+              const ctx = c.getContext('2d');
+              if (ctx) {
+                ctx.drawImage(img, 0, 0, c.width, c.height);
+                const b64 = c.toDataURL('image/jpeg', 0.88).split(',')[1];
+                c.width = c.height = 0;
+                return { filename: (name || 'bill.jpg').replace(/\.[^.]+$/, '') + '.jpg', mime_type: 'image/jpeg', file_base64: b64 };
+              }
+            }
+          } catch (_) {}
+        }
+        return {
+          filename: name || (isImg ? `bill_${Date.now()}.jpg` : `bill_${Date.now()}.pdf`),
+          mime_type: resolvedMime || (isImg ? 'image/jpeg' : 'application/pdf'),
+          file_base64: await readB64(file)
+        };
+      }
+
+      async function removeRemote(fileId) {
+        const res = await fetch(`${api}/capture-remove?t=${encodeURIComponent(token)}`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token, file_id: fileId })
+        });
+        if (res.status === 401 || res.status === 410) { showExpired('Session expired on PC. Please scan a fresh QR code.'); return false; }
+        return res.ok || res.status === 404;
+      }
+
+      async function removeItem(it) {
+        if (it.removing) return;
+        it.removing = true;
+        if (!it.fileId) { it.cancelled = true; dropLocal(it); return; }
+        renderItem(it);
+        try {
+          if (await removeRemote(it.fileId)) dropLocal(it);
+          else { it.removing = false; it.error = 'Remove failed'; renderItem(it); }
+        } catch (_) { it.removing = false; renderItem(it); }
+      }
+
+      async function uploadItem(it) {
+        if (expired || it.cancelled) return;
+        it.status = 'uploading'; it.error = ''; renderItem(it);
+        try {
+          const payload = await preparePayload(it.file, it.previewUrl);
+          if (it.cancelled) return;
+          const res = await fetch(`${api}/capture-upload?t=${encodeURIComponent(token)}`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token, ...payload })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.status === 401 || res.status === 404 || res.status === 410) { showExpired(data.error || data.detail || 'Session expired or closed on PC.'); return; }
+          const fid = data.file_id || data.id;
+          if (!res.ok || !fid) throw new Error(data.detail || data.error || `HTTP ${res.status}`);
+          if (it.cancelled) { await removeRemote(fid).catch(() => {}); return; }
+          it.fileId = fid; it.filename = data.filename || payload.filename; it.status = 'ok'; it.syncedAt = Date.now(); it.file = null;
+          renderItem(it);
+        } catch (err) {
+          if (it.cancelled) return;
+          it.status = 'error'; it.error = err && err.message ? err.message : 'Upload failed'; renderItem(it);
+        }
+      }
+
+      function handleFiles(input) {
+        const files = Array.from(input.files || []);
+        input.value = '';
+        if (!files.length || expired) return;
+        for (const file of files) {
+          const isImg = (file.type || '').startsWith('image/') || /\.(jpe?g|png|webp|heic|heif)$/i.test(file.name || '');
+          const it = {
+            localId: ++seq, file, filename: file.name || `bill_${seq}.jpg`,
+            mimeType: file.type || (isImg ? 'image/jpeg' : 'application/pdf'),
+            previewUrl: isImg ? URL.createObjectURL(file) : null,
+            status: 'uploading', fileId: null, removing: false, cancelled: false, syncedAt: 0, el: null
+          };
+          items.push(it); renderItem(it); uploadItem(it);
+        }
+      }
+
+      function syncRemote(remoteFiles, pollStartedAt) {
+        const map = new Map();
+        for (const rf of remoteFiles) { const fid = rf.file_id || rf.id; if (fid) map.set(String(fid), rf); }
+        for (let i = items.length - 1; i >= 0; i--) {
+          const it = items[i];
+          if (it.status === 'ok' && it.fileId && it.syncedAt < pollStartedAt && !map.has(String(it.fileId))) dropLocal(it);
+        }
+        for (const [fid, rf] of map.entries()) {
+          if (!items.some((it) => String(it.fileId || '') === fid)) {
+            const it = {
+              localId: ++seq, file: null, filename: rf.filename || `Bill_${fid}`, mimeType: rf.mime_type || 'image/jpeg',
+              previewUrl: null, status: 'ok', fileId: fid, removing: false, cancelled: false, syncedAt: Date.now(), el: null
+            };
+            items.push(it); renderItem(it);
+          }
+        }
+      }
+
+      async function fetchSession(init) {
+        if (!token) { showExpired('Missing session token. Please scan the QR code from your PC again.'); return; }
+        const t0 = Date.now();
+        try {
+          const res = await fetch(`${api}/capture-sessions/${encodeURIComponent(token)}?t=${encodeURIComponent(token)}`, { cache: 'no-store' });
+          if (res.status === 401 || res.status === 404 || res.status === 410) {
+            showExpired('This capture session was closed or expired. Please scan a fresh QR code from your PC.'); return;
+          }
+          if (!res.ok) {
+            if (init) showExpired('Unable to validate capture session. Please scan a fresh QR code.');
+            else $('syncLbl').textContent = 'Reconnecting…';
+            return;
+          }
+          const d = await res.json();
+          if (d.active === false || d.expired === true || d.status === 'expired' || d.status === 'closed') {
+            showExpired('This capture session has ended on your PC. Scan a fresh QR code if you need more uploads.'); return;
+          }
+          $('companyName').textContent = d.company_name || d.company || d.target_company || d.client_name || 'Selected Company';
+          $('billBadge').textContent = d.bill_type || d.billType || d.invoice_type || 'Invoice';
+          const exp = parseExpiry(d); if (exp) expiresAtMs = exp;
+          updateTimer();
+          if (Array.isArray(d.files || d.items)) syncRemote(d.files || d.items, t0);
+          $('syncLbl').textContent = 'Live sync';
+          if (init) {
+            $('loadingCard').classList.add('hide'); $('app').classList.remove('hide');
+            timerId = setInterval(updateTimer, 1000); syncId = setInterval(() => fetchSession(false), 4000);
+          }
+        } catch (_) {
+          if (init) showExpired('Could not reach your PC server. Ensure your phone is on the same Wi-Fi/network.');
+          else $('syncLbl').textContent = 'Offline — retrying…';
+        }
+      }
+
+      $('camInput').addEventListener('change', (e) => handleFiles(e.target));
+      $('galInput').addEventListener('change', (e) => handleFiles(e.target));
+      fetchSession(true);
+    })();
+  </script>
+</body>
+</html>

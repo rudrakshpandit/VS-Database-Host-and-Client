@@ -9,9 +9,11 @@ Creates persistent tables for:
 """
 
 from __future__ import annotations
+import contextlib
 import sqlite3
 import logging
 from pathlib import Path
+from typing import Iterator
 
 logger = logging.getLogger("vs_database.automation_db")
 
@@ -73,6 +75,9 @@ CREATE TABLE IF NOT EXISTS automation_transactions (
     duplicate_details TEXT,
     is_excluded INTEGER DEFAULT 0,
     exclusion_reason TEXT,
+    is_ai_assigned INTEGER DEFAULT 0,
+    suggestion_status TEXT DEFAULT 'none',
+    suggestion_source TEXT DEFAULT 'none',
     posting_status TEXT DEFAULT 'pending', -- pending, posted, failed, skipped
     tally_voucher_number TEXT,
     tally_guid TEXT,
@@ -152,6 +157,67 @@ CREATE TABLE IF NOT EXISTS automation_company_learning (
     updated_at TEXT NOT NULL
 );
 
+-- 7. Bulk Invoice Upload Batches
+CREATE TABLE IF NOT EXISTS automation_invoice_batches (
+    batch_id TEXT PRIMARY KEY,
+    company_name TEXT NOT NULL,
+    direction TEXT NOT NULL DEFAULT 'Purchase', -- Purchase | Sales
+    default_mode TEXT NOT NULL DEFAULT 'Item', -- Item | Accounting
+    status TEXT NOT NULL DEFAULT 'draft',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- 8. Bulk Uploaded Invoices
+CREATE TABLE IF NOT EXISTS automation_invoices (
+    invoice_id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL,
+    source_filename TEXT NOT NULL,
+    file_format TEXT NOT NULL,
+    file_hash TEXT,
+    direction TEXT NOT NULL DEFAULT 'Purchase', -- Purchase | Sales
+    invoice_mode TEXT NOT NULL DEFAULT 'Item', -- Item | Accounting
+    invoice_no TEXT,
+    invoice_date TEXT,
+    reference_no TEXT,
+    party_name TEXT,
+    party_gstin TEXT,
+    place_of_supply TEXT,
+    mapped_party_ledger TEXT,
+    mapped_voucher_type TEXT,
+    mapped_tax_mode TEXT DEFAULT 'NONE', -- CGST_SGST | IGST | NONE
+    taxable_total DECIMAL(15, 2) DEFAULT 0,
+    cgst_total DECIMAL(15, 2) DEFAULT 0,
+    sgst_total DECIMAL(15, 2) DEFAULT 0,
+    igst_total DECIMAL(15, 2) DEFAULT 0,
+    round_off DECIMAL(15, 2) DEFAULT 0,
+    grand_total DECIMAL(15, 2) DEFAULT 0,
+    line_items_json TEXT DEFAULT '[]',
+    ledgers_json TEXT DEFAULT '[]',
+    confidence REAL DEFAULT 0.0,
+    validation_errors_json TEXT DEFAULT '[]',
+    posting_status TEXT DEFAULT 'pending', -- pending | posted | failed
+    tally_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY(batch_id) REFERENCES automation_invoice_batches(batch_id) ON DELETE CASCADE
+);
+
+-- 9. Uploaded Original Invoice Documents (preserved for side-by-side preview & retry)
+CREATE TABLE IF NOT EXISTS automation_invoice_documents (
+    doc_id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    file_format TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    file_hash TEXT,
+    storage_relpath TEXT NOT NULL,
+    page_count INTEGER DEFAULT 1,
+    size_bytes INTEGER DEFAULT 0,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(batch_id) REFERENCES automation_invoice_batches(batch_id) ON DELETE CASCADE
+);
+
 -- Indices for rapid indexing & filtering
 CREATE INDEX IF NOT EXISTS idx_auto_txns_sess ON automation_transactions(session_id);
 CREATE INDEX IF NOT EXISTS idx_auto_txns_narr ON automation_transactions(normalized_narration);
@@ -160,28 +226,90 @@ CREATE INDEX IF NOT EXISTS idx_auto_rules_comp ON automation_mapping_rules(compa
 CREATE INDEX IF NOT EXISTS idx_auto_post_sess ON automation_posting_records(session_id);
 CREATE INDEX IF NOT EXISTS idx_auto_ask_sess ON automation_ask_tally_messages(session_id);
 CREATE INDEX IF NOT EXISTS idx_auto_learn_comp ON automation_company_learning(company_name, normalized_pattern, direction_condition);
+CREATE INDEX IF NOT EXISTS idx_auto_inv_batch ON automation_invoices(batch_id);
+CREATE INDEX IF NOT EXISTS idx_auto_inv_hash ON automation_invoices(batch_id, file_hash);
+CREATE INDEX IF NOT EXISTS idx_auto_inv_doc ON automation_invoice_documents(batch_id);
 """
+
+@contextlib.contextmanager
+def db_conn(
+    db_path: Path | str,
+    timeout: float = 30.0,
+    row_factory: bool = False,
+) -> Iterator[sqlite3.Connection]:
+    """Opens a SQLite connection with busy_timeout and foreign_keys enabled, always closing on exit."""
+    con = sqlite3.connect(db_path, timeout=timeout)
+    try:
+        if row_factory:
+            con.row_factory = sqlite3.Row
+        con.execute("PRAGMA busy_timeout = 30000")
+        con.execute("PRAGMA foreign_keys = ON")
+        yield con
+    finally:
+        con.close()
+
 
 def init_automation_tables(db_path: Path):
     """Executes schema creation safely in the SQLite database without resetting existing data."""
     try:
-        with sqlite3.connect(db_path, timeout=10) as con:
+        with db_conn(db_path, timeout=30.0) as con:
+            con.execute("PRAGMA journal_mode = WAL")
             con.executescript(SCHEMA_SQL)
-            
+
             # Safe column migrations for automation_transactions
             cursor = con.cursor()
             cursor.execute("PRAGMA table_info(automation_transactions)")
             existing_cols = {row[1] for row in cursor.fetchall()}
-            
+
             if "is_ai_assigned" not in existing_cols:
                 con.execute("ALTER TABLE automation_transactions ADD COLUMN is_ai_assigned INTEGER DEFAULT 0")
             if "suggestion_status" not in existing_cols:
                 con.execute("ALTER TABLE automation_transactions ADD COLUMN suggestion_status TEXT DEFAULT 'none'")
             if "suggestion_source" not in existing_cols:
                 con.execute("ALTER TABLE automation_transactions ADD COLUMN suggestion_source TEXT DEFAULT 'none'")
-                
+
+            # Safe column migrations for automation_invoices (AI Invoice Intelligence & Verification)
+            inv_cols = {row[1] for row in con.execute("PRAGMA table_info(automation_invoices)").fetchall()}
+            inv_migrations = [
+                ("doc_id", "TEXT DEFAULT ''"),
+                ("source_pages_json", "TEXT DEFAULT '[]'"),
+                ("invoice_seq", "INTEGER DEFAULT 1"),
+                ("supplier_gstin", "TEXT DEFAULT ''"),
+                ("buyer_gstin", "TEXT DEFAULT ''"),
+                ("party_pan", "TEXT DEFAULT ''"),
+                ("party_address", "TEXT DEFAULT ''"),
+                ("party_state", "TEXT DEFAULT ''"),
+                ("po_number", "TEXT DEFAULT ''"),
+                ("reverse_charge", "INTEGER DEFAULT 0"),
+                ("cess_total", "DECIMAL(15, 2) DEFAULT 0"),
+                ("discount_total", "DECIMAL(15, 2) DEFAULT 0"),
+                ("charges_json", "TEXT DEFAULT '[]'"),
+                ("amount_in_words", "TEXT DEFAULT ''"),
+                ("paid_amount", "DECIMAL(15, 2) DEFAULT 0"),
+                ("balance_due", "DECIMAL(15, 2) DEFAULT 0"),
+                ("original_extracted_json", "TEXT DEFAULT '{}'"),
+                ("recalculated_json", "TEXT DEFAULT '{}'"),
+                ("user_overrides_json", "TEXT DEFAULT '{}'"),
+                ("field_status_json", "TEXT DEFAULT '{}'"),
+                ("audit_history_json", "TEXT DEFAULT '[]'"),
+                ("suggested_parties_json", "TEXT DEFAULT '[]'"),
+                ("matching_meta_json", "TEXT DEFAULT '{}'"),
+                ("narration", "TEXT DEFAULT ''"),
+                ("review_status", "TEXT DEFAULT 'pending'"),
+                ("reviewed_by", "TEXT DEFAULT ''"),
+                ("reviewed_at", "TEXT DEFAULT ''"),
+                ("extraction_source", "TEXT DEFAULT 'ocr_ai'"),
+                ("extraction_status", "TEXT DEFAULT 'ok'"),
+            ]
+            for col_name, col_def in inv_migrations:
+                if col_name not in inv_cols:
+                    con.execute(f"ALTER TABLE automation_invoices ADD COLUMN {col_name} {col_def}")
+
             con.commit()
             logger.info("Automation tables and migrations initialized successfully.")
     except Exception as e:
         logger.error(f"Error initializing automation tables: {e}")
         raise
+
+
+init_automation_db = init_automation_tables

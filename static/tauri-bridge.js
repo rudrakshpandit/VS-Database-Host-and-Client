@@ -452,28 +452,67 @@
     const originalFetch = window.fetch;
     window.fetch = async function (resource, init) {
       let finalResource = resource;
+      let isInternalApi = false;
       const targetBase = getBaseUrl();
-      if (targetBase !== window.location.origin) {
-        if (typeof resource === 'string') {
-          if (resource.startsWith('/api/') || resource.startsWith('api/')) {
+      if (typeof resource === 'string') {
+        if (resource.startsWith('/api/') || resource.startsWith('api/')) {
+          isInternalApi = true;
+          if (targetBase !== window.location.origin) {
             finalResource = resolveApiUrl(resource);
           }
-        } else if (resource instanceof Request) {
-          try {
-            const parsed = new URL(resource.url, window.location.href);
-            if (parsed.pathname.startsWith('/api/')) {
+        } else if (targetBase && resource.startsWith(targetBase + '/api/')) {
+          isInternalApi = true;
+        }
+      } else if (resource instanceof Request) {
+        try {
+          const parsed = new URL(resource.url, window.location.href);
+          if (parsed.pathname.startsWith('/api/') && (parsed.origin === window.location.origin || parsed.origin === targetBase)) {
+            isInternalApi = true;
+            if (targetBase !== window.location.origin) {
               finalResource = new Request(resolveApiUrl(parsed.pathname + parsed.search), resource);
             }
-          } catch (_) {}
-        }
+          }
+        } catch (_) {}
       }
 
       if (!cachedHandshakeToken && handshakePromise) {
         try { await handshakePromise; } catch (_) {}
       }
 
-      if (cachedHandshakeToken) {
-        init = init || {};
+      init = init ? Object.assign({}, init) : {};
+      if (isInternalApi) {
+        if (!init.credentials) {
+          init.credentials = 'include';
+        }
+        let sessToken = '';
+        try {
+          sessToken = localStorage.getItem('vs-session-token') || sessionStorage.getItem('vs-session-token') || '';
+        } catch (_) {}
+
+        const extraHeaders = {};
+        if (cachedHandshakeToken) {
+          extraHeaders['X-VS-Handshake-Token'] = cachedHandshakeToken;
+        }
+        if (sessToken) {
+          extraHeaders['X-VS-Session-Token'] = sessToken;
+          extraHeaders['Authorization'] = `Bearer ${sessToken}`;
+        }
+
+        if (Object.keys(extraHeaders).length > 0) {
+          if (init.headers instanceof Headers) {
+            Object.entries(extraHeaders).forEach(([k, v]) => {
+              if (!init.headers.has(k)) init.headers.set(k, v);
+            });
+          } else if (Array.isArray(init.headers)) {
+            const existingKeys = new Set(init.headers.map((pair) => String(pair[0] || '').toLowerCase()));
+            Object.entries(extraHeaders).forEach(([k, v]) => {
+              if (!existingKeys.has(k.toLowerCase())) init.headers.push([k, v]);
+            });
+          } else {
+            init.headers = Object.assign({}, extraHeaders, init.headers || {});
+          }
+        }
+      } else if (cachedHandshakeToken) {
         if (init.headers instanceof Headers) {
           if (!init.headers.has('X-VS-Handshake-Token')) {
             init.headers.set('X-VS-Handshake-Token', cachedHandshakeToken);
@@ -739,8 +778,24 @@
       }
       return null;
     },
+    openVsPdf: async function(filePath) {
+      const inv = getTauriInvoke();
+      if (inv) {
+        try {
+          const res = await inv('open_vs_pdf', { path: filePath || null });
+          if (res) return { ok: true, launched: true };
+        } catch (_) {}
+      }
+      if (filePath) {
+        return await this.openPath(filePath);
+      }
+      return { ok: false };
+    },
     handlePdfLaunch: async function(filePath) {
       if (!filePath) return false;
+      if (typeof global.openInVsPdf === 'function') {
+        return await global.openInVsPdf(filePath);
+      }
       if (typeof global.openPdfFilePathInStudio === 'function') {
         return await global.openPdfFilePathInStudio(filePath);
       }
@@ -787,7 +842,11 @@
   global.openPdfFilePathInStudio = async function(filePath) {
     if (!filePath || typeof filePath !== 'string') return false;
     const cleanPath = filePath.trim().replace(/^"(.*)"$/, '$1').replace(/^'(.*)'$/, '$1');
-    console.log('[PDF Viewer] Opening PDF in Studio:', cleanPath);
+    console.log('[PDF Viewer] Launching VS PDF with:', cleanPath);
+
+    if (typeof global.openInVsPdf === 'function') {
+      return await global.openInVsPdf(cleanPath);
+    }
 
     // Set navigation state immediately
     if (typeof global.current !== 'undefined') {
@@ -856,7 +915,9 @@
             const pdfPath = evt.payload;
             if (pdfPath) {
               console.log('[TauriBridge] Received open-pdf-file event:', pdfPath);
-              if (typeof global.openPdfFilePathInStudio === 'function') {
+              if (typeof global.openInVsPdf === 'function') {
+                await global.openInVsPdf(pdfPath);
+              } else if (typeof global.openPdfFilePathInStudio === 'function') {
                 await global.openPdfFilePathInStudio(pdfPath);
               }
             }
@@ -871,6 +932,50 @@
     } else {
       registerPdfOpenListener();
     }
+  }
+
+  // 13. Save-to-Client 75% Modal Trigger & External Event Listener
+  global.openSavePopup = function (opts = {}) {
+    if (typeof global.__internalOpenSavePopup === 'function') {
+      return global.__internalOpenSavePopup(opts);
+    }
+    // Queue request if app.js is still initializing
+    global._pendingSavePopupRequest = opts;
+    console.log('[TauriBridge] Queued save popup request:', opts);
+  };
+
+  if (typeof window !== 'undefined') {
+    const registerSavePopupListener = async () => {
+      try {
+        if (window.__TAURI__?.event?.listen) {
+          await window.__TAURI__.event.listen('open-save-popup', async (evt) => {
+            const payload = evt.payload || {};
+            console.log('[TauriBridge] Received open-save-popup event:', payload);
+            if (typeof global.openSavePopup === 'function') {
+              await global.openSavePopup(payload);
+            }
+          });
+        }
+      } catch (err) {
+        console.warn('[TauriBridge] Error setting up open-save-popup listener:', err);
+      }
+    };
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', registerSavePopupListener);
+    } else {
+      registerSavePopupListener();
+    }
+
+    // Window message listener for cross-frame / extension IPC triggers
+    window.addEventListener('message', (evt) => {
+      if (evt.data && (evt.data.type === 'VS_OPEN_SAVE_POPUP' || evt.data.action === 'openSavePopup')) {
+        const payload = evt.data.payload || evt.data.data || evt.data;
+        if (typeof global.openSavePopup === 'function') {
+          global.openSavePopup(payload);
+        }
+      }
+    });
   }
 
 })(typeof window !== 'undefined' ? window : this);

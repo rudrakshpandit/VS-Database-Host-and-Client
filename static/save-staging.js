@@ -125,7 +125,10 @@ class SaveStagingCoordinator {
         pdf_studio_session_id: res.session.session_id,
         initial_file_count: stagedIds.length
       };
-      if (typeof window.openPdfStudioSession === 'function') {
+      const targetFilePath = res.session.file_path || (selectedPdfs[0] && selectedPdfs[0].path);
+      if (typeof window.openInVsPdf === 'function') {
+        await window.openInVsPdf(targetFilePath);
+      } else if (typeof window.openPdfStudioSession === 'function') {
         window.openPdfStudioSession(res.session, res.thumbnails, this.activePdfStudioContext);
       } else {
         safeNavigate('pdf-studio');

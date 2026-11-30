@@ -5,7 +5,14 @@ import sys
 
 block_cipher = None
 
-datas = []
+datas = [
+    ('templates', 'templates'),
+    ('static/mobile_capture.html', 'static'),
+    ('static/logo Monogram.png', 'static'),
+    ('static/logo_emblem.png', 'static'),
+    ('static/icon-192.png', 'static'),
+    ('static/icon-512.png', 'static'),
+]
 
 hiddenimports = [
     'staging_manager',
@@ -18,6 +25,7 @@ hiddenimports = [
     'statement_parser',
     'automation_db',
     'tally_mcp_client',
+    'vertical_bs_engine',
     'openpyxl',
     'docx',
     'pptx',
@@ -32,6 +40,8 @@ hiddenimports = [
     'doc_recovery',
     'docir_builder',
     'qrcode',
+    'qrcode.image.pil',
+    'qrcode.image.base',
     'pymupdf',
     'fitz',
     'PIL',
@@ -44,6 +54,8 @@ hiddenimports = [
     'googleapiclient',
     'googleapiclient.discovery',
     'sqlite3',
+    'invoice_upload_engine',
+    'invoice_document_store',
     'json',
     'http.server',
     'socketserver',

@@ -1934,10 +1934,10 @@
             <td style="text-align:right;">
               <div class="item-actions" style="justify-content:flex-end;">
                 ${isFolder ? `
-                  <button class="item-act-btn btn-jump-folder" data-path="${escapeHtml(item.full_relative_path)}">📂 Jump to Folder</button>
+                  <button class="item-act-btn btn-jump-folder" data-path="${escapeHtml(item.full_relative_path)}"><svg class="i" style="width:11px;height:11px;stroke:currentColor;fill:none;vertical-align:middle;margin-right:2px;" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>Jump to Folder</button>
                 ` : `
-                  <button type="button" class="item-act-btn btn-view-inapp-pdf" onclick="window.openUniversalPdfViewer('${escapeHtml(fileNo)}', '${escapeHtml(item.full_relative_path).replace(/\\/g, '/')}', '${escapeHtml(storageKind)}', '${escapeHtml(item.name)}')" title="View in App">👁 View</button>
-                  <button class="item-act-btn btn-jump-folder" data-path="${escapeHtml(item.parent_path)}">📂 Open Folder</button>
+                  <button type="button" class="item-act-btn btn-view-inapp-pdf" onclick="window.openUniversalPdfViewer('${escapeHtml(fileNo)}', '${escapeHtml(item.full_relative_path).replace(/\\/g, '/')}', '${escapeHtml(storageKind)}', '${escapeHtml(item.name)}')" title="View in App"><svg class="i" style="width:11px;height:11px;stroke:currentColor;fill:none;vertical-align:middle;margin-right:2px;" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>View</button>
+                  <button class="item-act-btn btn-jump-folder" data-path="${escapeHtml(item.parent_path)}"><svg class="i" style="width:11px;height:11px;stroke:currentColor;fill:none;vertical-align:middle;margin-right:2px;" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>Open Folder</button>
                 `}
               </div>
             </td>
@@ -3013,8 +3013,8 @@
           <button type="button" class="vs-pdf-viewer-btn" id="uv-save-win-btn" title="Save to Windows">
             <svg class="i" style="width:13px;height:13px;margin-right:4px;"><use href="#download"/></svg>Save As
           </button>
-          <button type="button" class="vs-pdf-viewer-btn primary" id="uv-open-studio-btn" title="Edit in PDF Studio">
-            <svg class="i" style="width:13px;height:13px;margin-right:4px;"><use href="#edit"/></svg>Open in Studio
+          <button type="button" class="vs-pdf-viewer-btn primary" id="uv-open-studio-btn" title="Open in VS PDF">
+            <svg class="i" style="width:13px;height:13px;margin-right:4px;"><use href="#file"/></svg>Open in VS PDF
           </button>
           <button type="button" class="vs-pdf-viewer-btn" id="uv-close-btn" style="background:#dc2626;border-color:#dc2626;color:#fff;">✕ Close</button>
         </div>
@@ -3106,7 +3106,10 @@
 
     openStudioBtn.onclick = () => {
       closeViewer();
-      if (window.openPdfStudioSession && session) {
+      const filePath = session ? (session.file_path || session.path) : null;
+      if (typeof window.openInVsPdf === 'function') {
+        window.openInVsPdf(filePath);
+      } else if (window.openPdfStudioSession && session) {
         window.openPdfStudioSession(session, [], { clientFileNo, relPath });
       } else {
         safeNavigate('studio');

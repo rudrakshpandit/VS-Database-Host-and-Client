@@ -17,7 +17,7 @@ import io
 import json
 import logging
 from decimal import Decimal, InvalidOperation
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -45,7 +45,12 @@ def parse_decimal_safe(val: Any) -> Decimal:
         return Decimal("0.00")
     
     sc = s.strip()
-    is_negative = sc.startswith("-") or sc.endswith("-") or (sc.startswith("(") and sc.endswith(")"))
+    is_negative = (
+        sc.startswith("-")
+        or sc.endswith("-")
+        or (sc.startswith("(") and sc.endswith(")"))
+        or bool(re.match(r"^[^\d]*-\s*\d", sc))
+    )
     
     m = re.search(r"([0-9]+(?:,[0-9]+)*(?:\.[0-9]+)?)", sc)
     if not m:
@@ -60,12 +65,33 @@ def parse_decimal_safe(val: Any) -> Decimal:
     except (InvalidOperation, ValueError):
         return Decimal("0.00")
 
-def normalize_date_string(date_str: str) -> Optional[str]:
+
+def parse_running_balance_safe(val: Any) -> Optional[Decimal]:
+    """Parses a running balance cell, treating explicit 'Dr' suffix as negative (overdraft)."""
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or not re.search(r"\d", s):
+        return None
+    dec = parse_decimal_safe(s)
+    if re.search(r"(?:^|[\W\d])dr\b", s, re.IGNORECASE) and dec > Decimal("0.00"):
+        dec = -dec
+    return dec
+
+
+def normalize_date_string(date_str: Any) -> Optional[str]:
     """Normalizes dates into standard YYYY-MM-DD format."""
     if not date_str:
         return None
+    if isinstance(date_str, datetime):
+        return date_str.strftime("%Y-%m-%d")
+    if isinstance(date_str, date):
+        return date_str.strftime("%Y-%m-%d")
     s = str(date_str).strip()
+    if not s:
+        return None
     formats = [
+        "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y/%m/%d %H:%M:%S",
         "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y",
         "%Y-%m-%d", "%Y/%m/%d",
         "%d/%m/%y", "%d-%m-%y",
@@ -83,11 +109,13 @@ def normalize_date_string(date_str: str) -> Optional[str]:
             return dt.strftime("%Y-%m-%d")
         except ValueError:
             continue
-            
-    # Substring regex match for dates embedded within strings or table cells
-    m = re.search(r"(\d{1,2}[-/.\s][A-Za-z]{3,9}[-/.\s]\d{2,4})", s)
+
+    # Substring regex match: check YYYY-MM-DD BEFORE DD-MM-YY so "2025-04-01 00:00:00" never matches "25-04-01"
+    m = re.search(r"\b(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})(?=\D|$)", s)
     if not m:
-        m = re.search(r"(\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})", s)
+        m = re.search(r"\b(\d{1,2}[-/.\s][A-Za-z]{3,9}[-/.\s]\d{2,4})\b", s)
+    if not m:
+        m = re.search(r"\b(\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})\b", s)
     if m:
         sub_s = m.group(1).strip()
         for fmt in formats:
@@ -142,6 +170,34 @@ class BankStatementParser:
                 "error": f"Unsupported file extension: .{ext}. Supported formats: PDF, Excel (.xlsx/.xls), CSV, XML"
             }
 
+    @staticmethod
+    def _detect_column_map(row_lower: List[str]) -> Dict[str, int]:
+        """Maps bank statement header columns cleanly using word boundaries for short tokens."""
+        col_map: Dict[str, int] = {}
+        for c_idx, col_name in enumerate(row_lower):
+            if ("value date" in col_name or "val date" in col_name or "val dt" in col_name) and "val_date" not in col_map:
+                col_map["val_date"] = c_idx
+            elif "date" in col_name and "value" not in col_name and "val" not in col_name and "txn_date" not in col_map:
+                col_map["txn_date"] = c_idx
+            elif any(k in col_name for k in ("narration", "particular", "description", "details", "remarks")) and "narration" not in col_map:
+                col_map["narration"] = c_idx
+            elif any(k in col_name for k in ("chq", "cheque", "utr")) or re.search(r"\bref(?:erence)?\b", col_name):
+                if "ref" not in col_map:
+                    col_map["ref"] = c_idx
+            elif "balance" in col_name and "balance" not in col_map:
+                col_map["balance"] = c_idx
+            elif re.search(r"\bdr\s*/\s*cr\b|\bcr\s*/\s*dr\b|\bdebit\s*/\s*credit\b|\btxn\s*type\b", col_name):
+                col_map["dr_cr_ind"] = c_idx
+            elif ("debit" in col_name or "withdrawal" in col_name or re.search(r"\bdr\b", col_name)) and "credit" not in col_name:
+                if "debit" not in col_map:
+                    col_map["debit"] = c_idx
+            elif ("credit" in col_name or "deposit" in col_name or re.search(r"\bcr\b", col_name)) and "debit" not in col_name:
+                if "credit" not in col_map:
+                    col_map["credit"] = c_idx
+            elif "amount" in col_name and "amount" not in col_map:
+                col_map["amount"] = c_idx
+        return col_map
+
     @classmethod
     def parse_csv(cls, file_path: Path) -> Dict[str, Any]:
         """Parses CSV bank statement with robust delimiter detection."""
@@ -167,31 +223,15 @@ class BankStatementParser:
 
         # Detect header row
         header_idx = -1
-        col_map = {}
+        col_map: Dict[str, int] = {}
         for idx, row in enumerate(raw_rows[:25]):
             row_lower = [str(c).strip().lower() for c in row]
             has_date = any("date" in c for c in row_lower)
             has_narration = any(any(k in c for k in ("narration", "particular", "description", "details", "remarks")) for c in row_lower)
-            has_amount = any(any(k in c for k in ("debit", "credit", "withdrawal", "deposit", "amount", "dr", "cr")) for c in row_lower)
+            has_amount = any(any(k in c for k in ("debit", "credit", "withdrawal", "deposit", "amount")) or re.search(r"\b(?:dr|cr)\b", c) for c in row_lower)
             if has_date and (has_narration or has_amount):
                 header_idx = idx
-                for c_idx, col_name in enumerate(row_lower):
-                    if "date" in col_name and "value" not in col_name and "txn" not in col_map:
-                        col_map["txn_date"] = c_idx
-                    elif "value date" in col_name:
-                        col_map["val_date"] = c_idx
-                    elif any(k in col_name for k in ("narration", "particular", "description", "details", "remarks")):
-                        col_map["narration"] = c_idx
-                    elif any(k in col_name for k in ("chq", "cheque", "ref")):
-                        col_map["ref"] = c_idx
-                    elif any(k in col_name for k in ("debit", "withdrawal", "dr")):
-                        col_map["debit"] = c_idx
-                    elif any(k in col_name for k in ("credit", "deposit", "cr")):
-                        col_map["credit"] = c_idx
-                    elif "balance" in col_name:
-                        col_map["balance"] = c_idx
-                    elif "amount" in col_name and "debit" not in col_map:
-                        col_map["amount"] = c_idx
+                col_map = cls._detect_column_map(row_lower)
                 break
 
         if header_idx == -1:
@@ -201,11 +241,14 @@ class BankStatementParser:
         for r_idx, row in enumerate(raw_rows[header_idx + 1:], start=header_idx + 2):
             if not row or all(not str(c).strip() for c in row):
                 continue
-            
+
             raw_date = row[col_map["txn_date"]] if "txn_date" in col_map and col_map["txn_date"] < len(row) else ""
             norm_date = normalize_date_string(raw_date)
             if not norm_date:
-                continue # Likely a summary or footer row
+                continue  # Likely a summary or footer row
+
+            raw_val_date = row[col_map["val_date"]] if "val_date" in col_map and col_map["val_date"] < len(row) else ""
+            val_date = normalize_date_string(raw_val_date) or norm_date
 
             narration = row[col_map["narration"]] if "narration" in col_map and col_map["narration"] < len(row) else ""
             narration = str(narration).strip()
@@ -217,29 +260,38 @@ class BankStatementParser:
             credit = Decimal("0.00")
 
             if "debit" in col_map and col_map["debit"] < len(row):
-                debit = parse_decimal_safe(row[col_map["debit"]])
+                d_val = parse_decimal_safe(row[col_map["debit"]])
+                if d_val < Decimal("0.00"):
+                    credit += abs(d_val)
+                else:
+                    debit = d_val
             if "credit" in col_map and col_map["credit"] < len(row):
-                credit = parse_decimal_safe(row[col_map["credit"]])
+                c_val = parse_decimal_safe(row[col_map["credit"]])
+                if c_val < Decimal("0.00"):
+                    debit += abs(c_val)
+                else:
+                    credit += c_val
 
-            # Single amount column with Dr/Cr indicator
+            # Single amount column with Dr/Cr indicator (either inline or in separate dr_cr_ind column)
             if debit == Decimal("0.00") and credit == Decimal("0.00") and "amount" in col_map and col_map["amount"] < len(row):
                 raw_amt = str(row[col_map["amount"]]).strip()
                 parsed_amt = parse_decimal_safe(raw_amt)
-                if "dr" in raw_amt.lower() or parsed_amt < 0:
+                ind_val = str(row[col_map["dr_cr_ind"]]).strip().lower() if "dr_cr_ind" in col_map and col_map["dr_cr_ind"] < len(row) else ""
+                if re.search(r"\bdr\b|debit", ind_val) or re.search(r"\bdr\b", raw_amt.lower()) or parsed_amt < 0:
                     debit = abs(parsed_amt)
                 else:
                     credit = abs(parsed_amt)
 
             balance = None
             if "balance" in col_map and col_map["balance"] < len(row):
-                balance = parse_decimal_safe(row[col_map["balance"]])
+                balance = parse_running_balance_safe(row[col_map["balance"]])
 
             net_amount = credit - debit
 
             transactions.append({
                 "row_index": r_idx,
                 "txn_date": norm_date,
-                "value_date": norm_date,
+                "value_date": val_date,
                 "original_narration": narration,
                 "normalized_narration": re.sub(r"\s+", " ", narration).strip(),
                 "ref_number": ref or "",
@@ -253,7 +305,15 @@ class BankStatementParser:
 
     @classmethod
     def parse_excel(cls, file_path: Path) -> Dict[str, Any]:
-        """Parses Excel workbook (.xlsx / .xls) via openpyxl."""
+        """Parses Excel workbook (.xlsx) via openpyxl."""
+        try:
+            with open(file_path, "rb") as fb:
+                magic = fb.read(8)
+            if magic.startswith(b"\xd0\xcf\x11\xe0"):
+                return {"ok": False, "error": "Legacy binary .xls format is not supported. Please save the statement as .xlsx or .csv and re-upload."}
+        except Exception:
+            pass
+
         try:
             import openpyxl
         except ImportError:
@@ -267,38 +327,26 @@ class BankStatementParser:
 
         raw_rows = []
         for row in sheet.iter_rows(values_only=True):
-            raw_rows.append([str(c) if c is not None else "" for c in row])
+            raw_rows.append([
+                c.strftime("%Y-%m-%d") if isinstance(c, (datetime, date)) else (str(c) if c is not None else "")
+                for c in row
+            ])
+        wb.close()
 
         if not raw_rows:
             return {"ok": False, "error": "Excel sheet is empty"}
 
         # Search for header
         header_idx = -1
-        col_map = {}
+        col_map: Dict[str, int] = {}
         for idx, row in enumerate(raw_rows[:25]):
             row_lower = [str(c).strip().lower() for c in row]
             has_date = any("date" in c for c in row_lower)
             has_narration = any(any(k in c for k in ("narration", "particular", "description", "details", "remarks")) for c in row_lower)
-            has_amount = any(any(k in c for k in ("debit", "credit", "withdrawal", "deposit", "amount", "dr", "cr")) for c in row_lower)
+            has_amount = any(any(k in c for k in ("debit", "credit", "withdrawal", "deposit", "amount")) or re.search(r"\b(?:dr|cr)\b", c) for c in row_lower)
             if has_date and (has_narration or has_amount):
                 header_idx = idx
-                for c_idx, col_name in enumerate(row_lower):
-                    if "date" in col_name and "value" not in col_name and "txn_date" not in col_map:
-                        col_map["txn_date"] = c_idx
-                    elif "value date" in col_name:
-                        col_map["val_date"] = c_idx
-                    elif any(k in col_name for k in ("narration", "particular", "description", "details", "remarks")):
-                        col_map["narration"] = c_idx
-                    elif any(k in col_name for k in ("chq", "cheque", "ref")):
-                        col_map["ref"] = c_idx
-                    elif any(k in col_name for k in ("debit", "withdrawal", "dr")):
-                        col_map["debit"] = c_idx
-                    elif any(k in col_name for k in ("credit", "deposit", "cr")):
-                        col_map["credit"] = c_idx
-                    elif "balance" in col_name:
-                        col_map["balance"] = c_idx
-                    elif "amount" in col_name and "debit" not in col_map:
-                        col_map["amount"] = c_idx
+                col_map = cls._detect_column_map(row_lower)
                 break
 
         if header_idx == -1:
@@ -313,6 +361,9 @@ class BankStatementParser:
             if not norm_date:
                 continue
 
+            raw_val_date = row[col_map["val_date"]] if "val_date" in col_map and col_map["val_date"] < len(row) else ""
+            val_date = normalize_date_string(raw_val_date) or norm_date
+
             narration = row[col_map["narration"]] if "narration" in col_map and col_map["narration"] < len(row) else ""
             narration = str(narration).strip()
 
@@ -323,28 +374,37 @@ class BankStatementParser:
             credit = Decimal("0.00")
 
             if "debit" in col_map and col_map["debit"] < len(row):
-                debit = parse_decimal_safe(row[col_map["debit"]])
+                d_val = parse_decimal_safe(row[col_map["debit"]])
+                if d_val < Decimal("0.00"):
+                    credit += abs(d_val)
+                else:
+                    debit = d_val
             if "credit" in col_map and col_map["credit"] < len(row):
-                credit = parse_decimal_safe(row[col_map["credit"]])
+                c_val = parse_decimal_safe(row[col_map["credit"]])
+                if c_val < Decimal("0.00"):
+                    debit += abs(c_val)
+                else:
+                    credit += c_val
 
             if debit == Decimal("0.00") and credit == Decimal("0.00") and "amount" in col_map and col_map["amount"] < len(row):
                 raw_amt = str(row[col_map["amount"]]).strip()
                 parsed_amt = parse_decimal_safe(raw_amt)
-                if "dr" in raw_amt.lower() or parsed_amt < 0:
+                ind_val = str(row[col_map["dr_cr_ind"]]).strip().lower() if "dr_cr_ind" in col_map and col_map["dr_cr_ind"] < len(row) else ""
+                if re.search(r"\bdr\b|debit", ind_val) or re.search(r"\bdr\b", raw_amt.lower()) or parsed_amt < 0:
                     debit = abs(parsed_amt)
                 else:
                     credit = abs(parsed_amt)
 
             balance = None
             if "balance" in col_map and col_map["balance"] < len(row):
-                balance = parse_decimal_safe(row[col_map["balance"]])
+                balance = parse_running_balance_safe(row[col_map["balance"]])
 
             net_amount = credit - debit
 
             transactions.append({
                 "row_index": r_idx,
                 "txn_date": norm_date,
-                "value_date": norm_date,
+                "value_date": val_date,
                 "original_narration": narration,
                 "normalized_narration": re.sub(r"\s+", " ", narration).strip(),
                 "ref_number": ref or "",
@@ -432,23 +492,7 @@ class BankStatementParser:
                     has_amt = any(any(k in c for k in ("debit", "credit", "withdrawal", "deposit", "amount", "balance", "dr", "cr")) for c in row_str)
                     if has_date and has_amt:
                         header_row_idx = r_idx
-                        for c_idx, c_val in enumerate(row_str):
-                            if "date" in c_val and "value" not in c_val and "val" not in c_val and "txn_date" not in table_col_map:
-                                table_col_map["txn_date"] = c_idx
-                            elif "value date" in c_val or "val date" in c_val or "val dt" in c_val:
-                                table_col_map["val_date"] = c_idx
-                            elif any(k in c_val for k in ("narration", "particular", "description", "details", "remarks")):
-                                table_col_map["narration"] = c_idx
-                            elif any(k in c_val for k in ("chq", "cheque", "ref", "reference", "utr")):
-                                table_col_map["ref"] = c_idx
-                            elif any(k in c_val for k in ("debit", "withdrawal", "dr")):
-                                table_col_map["debit"] = c_idx
-                            elif any(k in c_val for k in ("credit", "deposit", "cr")):
-                                table_col_map["credit"] = c_idx
-                            elif "balance" in c_val:
-                                table_col_map["balance"] = c_idx
-                            elif "amount" in c_val and "debit" not in table_col_map:
-                                table_col_map["amount"] = c_idx
+                        table_col_map = cls._detect_column_map(row_str)
                         break
 
                 if header_row_idx != -1:
@@ -477,15 +521,24 @@ class BankStatementParser:
                     debit = Decimal("0.00")
                     credit = Decimal("0.00")
                     if "debit" in active_col_map and active_col_map["debit"] < len(row):
-                        debit = parse_decimal_safe(str(row[active_col_map["debit"]] or ""))
+                        d_val = parse_decimal_safe(str(row[active_col_map["debit"]] or ""))
+                        if d_val < Decimal("0.00"):
+                            credit += abs(d_val)
+                        else:
+                            debit = d_val
                     if "credit" in active_col_map and active_col_map["credit"] < len(row):
-                        credit = parse_decimal_safe(str(row[active_col_map["credit"]] or ""))
+                        c_val = parse_decimal_safe(str(row[active_col_map["credit"]] or ""))
+                        if c_val < Decimal("0.00"):
+                            debit += abs(c_val)
+                        else:
+                            credit += c_val
 
                     # Single amount column
                     if debit == Decimal("0.00") and credit == Decimal("0.00") and "amount" in active_col_map and active_col_map["amount"] < len(row):
                         raw_a = str(row[active_col_map["amount"]] or "")
                         parsed_a = parse_decimal_safe(raw_a)
-                        if "dr" in raw_a.lower() or parsed_a < 0:
+                        ind_a = str(row[active_col_map["dr_cr_ind"]] or "").strip().lower() if "dr_cr_ind" in active_col_map and active_col_map["dr_cr_ind"] < len(row) else ""
+                        if re.search(r"\bdr\b|debit", ind_a) or re.search(r"\bdr\b", raw_a.lower()) or parsed_a < 0:
                             debit = abs(parsed_a)
                         else:
                             credit = abs(parsed_a)
@@ -493,14 +546,17 @@ class BankStatementParser:
                     balance = None
                     if "balance" in active_col_map and active_col_map["balance"] < len(row):
                         bal_str = str(row[active_col_map["balance"]] or "")
-                        if re.search(r"\d", bal_str):
-                            balance = parse_decimal_safe(bal_str)
+                        balance = parse_running_balance_safe(bal_str)
 
-                    if norm_d and (debit > Decimal("0.00") or credit > Decimal("0.00") or balance is not None):
+                    val_date_idx = active_col_map.get("val_date")
+                    raw_vd = str(row[val_date_idx] or "").strip() if val_date_idx is not None and val_date_idx < len(row) else ""
+                    norm_vd = normalize_date_string(raw_vd) or norm_d
+
+                    if norm_d and (debit > Decimal("0.00") or credit > Decimal("0.00")):
                         curr_txn = {
                             "row_index": len(transactions) + 1,
                             "txn_date": norm_d,
-                            "value_date": norm_d,
+                            "value_date": norm_vd,
                             "original_narration": narration,
                             "normalized_narration": narration,
                             "ref_number": ref or extract_reference_number(narration) or "",
@@ -581,22 +637,25 @@ class BankStatementParser:
 
                         if len(amounts) == 1:
                             amt = parse_decimal_safe(amounts[0])
-                            if any(k in line_str.lower() for k in ("dr", "withdrawal", "debit")):
+                            if re.search(r"\b(?:dr|withdrawal|debit)\b", line_str, re.IGNORECASE):
                                 debit = amt
                             else:
                                 credit = amt
                         elif len(amounts) == 2:
                             a1 = parse_decimal_safe(amounts[0])
                             a2 = parse_decimal_safe(amounts[1])
-                            if "dr" in line_str.lower():
+                            balance = a2
+                            if re.search(r"\b(?:dr|withdrawal|debit)\b", line_str, re.IGNORECASE):
                                 debit = a1
-                                balance = a2
-                            elif "cr" in line_str.lower():
+                            elif re.search(r"\b(?:cr|deposit|credit)\b", line_str, re.IGNORECASE):
                                 credit = a1
-                                balance = a2
+                            elif prev_balance := (Decimal(str(transactions[-1]["running_balance"])) if transactions and transactions[-1].get("running_balance") is not None else None):
+                                if a2 < prev_balance:
+                                    debit = a1
+                                else:
+                                    credit = a1
                             else:
                                 debit = a1
-                                credit = a2
                         elif len(amounts) >= 3:
                             debit = parse_decimal_safe(amounts[-3])
                             credit = parse_decimal_safe(amounts[-2])
@@ -657,22 +716,29 @@ class BankStatementParser:
                 credit = Decimal("0.00")
                 ref = ""
 
+                entry_cdt_dbt = ""
+                for child in node.iter():
+                    c_tag = child.tag.split("}")[-1].lower()
+                    c_txt = (child.text or "").strip()
+                    if c_tag == "cdtdbtind" and c_txt:
+                        entry_cdt_dbt = c_txt.upper()
+
                 for child in node.iter():
                     c_tag = child.tag.split("}")[-1].lower()
                     c_txt = (child.text or "").strip()
                     if not c_txt:
                         continue
-                    if "date" in c_tag and not date_val:
+                    if ("date" in c_tag or c_tag in ("dt", "dttm", "bookgdt", "valdt")) and not date_val:
                         date_val = normalize_date_string(c_txt)
                     elif any(k in c_tag for k in ("desc", "narr", "details", "ustrd", "particular")):
                         narration += " " + c_txt
                     elif any(k in c_tag for k in ("ref", "acctsvcrref", "endtoendid")):
                         ref = c_txt
-                    elif "amt" in c_tag or "amount" in c_tag:
+                    elif ("amt" in c_tag or "amount" in c_tag) and debit == 0 and credit == 0:
                         amt = parse_decimal_safe(c_txt)
-                        # Check Dr/Cr indicator in attribute or sibling
-                        indicator = child.attrib.get("CdtDbtInd", "").upper()
-                        if indicator == "DBIT" or "dr" in c_txt.lower():
+                        # Check Dr/Cr indicator in attribute, sibling <CdtDbtInd>, or text
+                        indicator = (child.attrib.get("CdtDbtInd") or entry_cdt_dbt or "").upper()
+                        if indicator == "DBIT" or re.search(r"\bdr\b", c_txt, re.IGNORECASE):
                             debit = amt
                         else:
                             credit = amt
@@ -711,23 +777,29 @@ class BankStatementParser:
         from_date = dates[0] if dates else None
         to_date = dates[-1] if dates else None
 
+        # Detect descending (reverse-chronological) bank statement order
+        chrono_txns = transactions
+        dated_txns = [t for t in transactions if t.get("txn_date")]
+        if len(dated_txns) >= 2 and dated_txns[0]["txn_date"] > dated_txns[-1]["txn_date"]:
+            chrono_txns = list(reversed(transactions))
+
         # Check running balance reconciliation where available
         reconciliation_status = "unverified"
         opening_bal = None
         closing_bal = None
         calc_diff = Decimal("0.00")
 
-        first_bal = transactions[0].get("running_balance")
-        last_bal = transactions[-1].get("running_balance")
+        first_bal = chrono_txns[0].get("running_balance")
+        last_bal = chrono_txns[-1].get("running_balance")
 
         if first_bal is not None and last_bal is not None:
-            # First transaction: Opening balance = first running_bal - (credit - debit)
-            t0_net = Decimal(str(transactions[0]["credit_amount"])) - Decimal(str(transactions[0]["debit_amount"]))
+            # Earliest transaction: Opening balance = earliest running_bal - (credit - debit)
+            t0_net = Decimal(str(chrono_txns[0]["credit_amount"])) - Decimal(str(chrono_txns[0]["debit_amount"]))
             opening_bal = Decimal(str(first_bal)) - t0_net
             closing_bal = Decimal(str(last_bal))
             expected_closing = opening_bal + total_credits - total_debits
             calc_diff = abs(closing_bal - expected_closing)
-            if calc_diff < Decimal("0.05"):
+            if calc_diff <= Decimal("0.01"):
                 reconciliation_status = "verified"
             else:
                 reconciliation_status = "difference_detected"

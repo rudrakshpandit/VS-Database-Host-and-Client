@@ -137,12 +137,12 @@
     </style>
 
     <!-- Design Tokens & Local Stylesheets (Prioritized before external network fonts) -->
-    <link rel="stylesheet" href="tokens.css?v=2.3.1">
-    <link rel="stylesheet" href="app.css?v=2.3.1">
-    <link rel="stylesheet" href="vs-ai.css?v=2.3.1">
-    <link rel="stylesheet" href="studio.css?v=2.3.1">
-    <link rel="stylesheet" href="keyboard.css?v=2.3.1">
-    <link rel="stylesheet" href="automation.css?v=2.3.1">
+    <link rel="stylesheet" href="tokens.css?v=2.3.2">
+    <link rel="stylesheet" href="app.css?v=2.3.2">
+    <link rel="stylesheet" href="vs-ai.css?v=2.3.2">
+    <link rel="stylesheet" href="studio.css?v=2.3.2">
+    <link rel="stylesheet" href="keyboard.css?v=2.3.2">
+    <link rel="stylesheet" href="automation.css?v=2.3.2">
 
 
 </head>
@@ -161,8 +161,8 @@
     <symbol id="drive" viewBox="0 0 24 24"><path d="M7 18a4 4 0 01-.6-7.95A6 6 0 0118 9.5 4.3 4.3 0 0117.5 18z"/></symbol>
     <symbol id="backup" viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/></symbol>
     <symbol id="activity" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></symbol>
-    <symbol id="setup" viewBox="0 0 24 24"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></symbol>
-    <symbol id="automation" viewBox="0 0 24 24"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/><circle cx="12" cy="12" r="3.5"/></symbol>
+    <symbol id="setup" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-2 2 2 2 0 01-2-2v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83 0 2 2 0 010-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 01-2-2 2 2 0 012-2h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 010-2.83 2 2 0 012.83 0l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 012-2 2 2 0 012 2v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 0 2 2 0 010 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9a1.65 1.65 0 001.51 1H21a2 2 0 012 2 2 2 0 01-2 2h-.09a1.65 1.65 0 00-1.51 1z"/></symbol>
+    <symbol id="automation" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="6" height="6" rx="1.5"/><rect x="14.5" y="14.5" width="6" height="6" rx="1.5"/><path d="M9.5 6.5h5a2 2 0 012 2v6M6.5 9.5v6a2 2 0 002 2h6M16.5 3.5l-2 3h3l-2 3"/></symbol>
     <symbol id="users" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></symbol>
     <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></symbol>
@@ -307,11 +307,9 @@
             <button data-page="save" title="Save Files" data-t="Save Files"><svg class="i" aria-hidden="true"><use href="#upload"/></svg><span>Save Files</span></button>
             <button data-page="pdf-studio" id="nav-pdf-studio" class="btn-studio" title="Studio" data-t="Studio"><svg class="i" aria-hidden="true"><use href="#studio"/></svg><span>Studio</span></button>
             <button data-page="vs-ai" id="nav-vs-ai" class="btn-vs-ai" title="VS AI" data-t="VS AI"><svg class="i" aria-hidden="true"><use href="#ai"/></svg><span>VS AI</span></button>
-            <button data-page="drive" title="Drive Sharing" data-t="Drive Sharing"><svg class="i" aria-hidden="true"><use href="#drive"/></svg><span>Drive Sharing</span></button>
-            <button data-page="backup" title="Backup & Restore" data-t="Backup & Restore"><svg class="i" aria-hidden="true"><use href="#backup"/></svg><span>Backup & Restore</span></button>
             <button data-page="automation" id="nav-automation" class="btn-automation" title="Automation" data-t="Automation"><svg class="i" aria-hidden="true"><use href="#automation"/></svg><span>Automation</span></button>
             <button data-page="activity" title="Activity" data-t="Activity"><svg class="i" aria-hidden="true"><use href="#activity"/></svg><span>Activity</span></button>
-            <button data-page="setup" title="Setup" data-t="Setup"><svg class="i" aria-hidden="true"><use href="#setup"/></svg><span>Setup</span></button>
+            <button data-page="settings" title="Settings" data-t="Settings"><svg class="i" aria-hidden="true"><use href="#setup"/></svg><span>Settings</span></button>
             <button data-page="users" id="nav-users" title="Users & Devices" data-t="Users & Devices"><svg class="i" aria-hidden="true"><use href="#users"/></svg><span>Users & Devices</span></button>
         </nav>
 
@@ -506,17 +504,18 @@
 <div id="auth-modal-root"></div>
 
 <!-- Application Scripts (Local first so startup never blocks on external CDN) -->
-<script src="tauri-bridge.js?v=2.3.1"></script>
-<script src="keyboard-engine.js?v=2.3.1"></script>
-<script src="glass-ui-kit.js?v=2.3.1"></script>
-<script src="save-staging.js?v=2.3.1"></script>
-<script src="ai-rename.js?v=2.3.1"></script>
-<script src="pdf-studio.js?v=2.3.1"></script>
-<script src="vs-ai.js?v=2.3.1"></script>
-<script src="automation.js?v=2.3.1"></script>
-<script src="app.js?v=2.3.1"></script>
-<script src="enhancements.js?v=2.3.1"></script>
-<script src="client-portal.js?v=2.3.1"></script>
+<script src="tauri-bridge.js?v=2.3.2"></script>
+<script src="keyboard-engine.js?v=2.3.2"></script>
+<script src="glass-ui-kit.js?v=2.3.2"></script>
+<script src="save-staging.js?v=2.3.2"></script>
+<script src="ai-rename.js?v=2.3.2"></script>
+<script src="pdf-studio.js?v=2.3.2"></script>
+<script src="vs-ai.js?v=2.3.2"></script>
+<script src="automation.js?v=2.3.2"></script>
+<script src="automation_extras.js?v=2.3.2"></script>
+<script src="app.js?v=2.3.2"></script>
+<script src="enhancements.js?v=2.3.2"></script>
+<script src="client-portal.js?v=2.3.2"></script>
 
 <!-- Visual Diagrams (Mermaid.js loaded non-blockingly) -->
 <script defer src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js" onload="try{if(window.mermaid){mermaid.initialize({startOnLoad:false,theme:'neutral',securityLevel:'loose'});}}catch(e){}"></script>

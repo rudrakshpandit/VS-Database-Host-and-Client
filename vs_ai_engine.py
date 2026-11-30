@@ -189,38 +189,207 @@ class GeminiProvider:
         self._cached_key = None
         self._key_lock = threading.Lock()
         self._active_model = self.DEFAULT_MODEL
+        self._last_validation: Dict[str, Any] = {}
 
     def get_active_model(self) -> str:
         """Returns the configured or discovered active Gemini model."""
+        import contextlib
         with self._key_lock:
             try:
-                with sqlite3.connect(self.db_path, timeout=5) as con:
+                with contextlib.closing(sqlite3.connect(self.db_path, timeout=5)) as con:
                     row = con.execute("SELECT value FROM settings WHERE key='gemini_model'").fetchone()
-                    if row and row[0] and row[0].strip():
-                        return row[0].strip()
+                    if row and row[0] and str(row[0]).strip():
+                        return str(row[0]).strip()
             except Exception:
                 pass
         return self._active_model or self.DEFAULT_MODEL
 
     def set_active_model(self, model: str):
+        import contextlib
         self._active_model = model.strip()
         with self._key_lock:
             try:
-                with sqlite3.connect(self.db_path, timeout=5) as con:
-                    con.execute(
-                        "INSERT INTO settings(key, value) VALUES('gemini_model', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                        (model.strip(),)
-                    )
+                with contextlib.closing(sqlite3.connect(self.db_path, timeout=5)) as con:
+                    with con:
+                        con.execute(
+                            "INSERT INTO settings(key, value) VALUES('gemini_model', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                            (model.strip(),)
+                        )
             except Exception:
                 pass
 
+    def _vault_key_path(self) -> Path:
+        return self.db_path.parent / ".pdf_vault.key"
+
+    def _get_vault_aesgcm(self):
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        key_path = self._vault_key_path()
+        key_path.parent.mkdir(parents=True, exist_ok=True)
+        if not key_path.is_file():
+            key = AESGCM.generate_key(bit_length=256)
+            key_path.write_bytes(key)
+            try:
+                os.chmod(key_path, 0o600)
+            except Exception:
+                pass
+        return AESGCM(key_path.read_bytes())
+
+    def _encrypt_secret(self, plaintext: str) -> str:
+        clean = (plaintext or "").strip()
+        if not clean:
+            return ""
+        try:
+            aesgcm = self._get_vault_aesgcm()
+            nonce = os.urandom(12)
+            ct = aesgcm.encrypt(nonce, clean.encode("utf-8"), None)
+            return "enc:v1:" + base64.b64encode(nonce + ct).decode("ascii")
+        except ImportError:
+            if sys.platform == "win32":
+                return self._dpapi_encrypt(clean)
+            raise RuntimeError("No encryption provider available for API key storage.")
+        except Exception as exc:
+            raise RuntimeError(f"Failed to encrypt API key in local vault: {exc}")
+
+    def _decrypt_secret(self, stored: str) -> str:
+        val = (stored or "").strip()
+        if not val:
+            return ""
+        if val.startswith("enc:v1:"):
+            aesgcm = self._get_vault_aesgcm()
+            raw = base64.b64decode(val[7:])
+            if len(raw) < 28:
+                raise ValueError("Corrupted encrypted API key record.")
+            return aesgcm.decrypt(raw[:12], raw[12:], None).decode("utf-8")
+        if val.startswith("enc:dpapi:") and sys.platform == "win32":
+            return self._dpapi_decrypt(val[10:])
+        # Legacy plaintext key in settings table: return directly
+        return val
+
+    @staticmethod
+    def _dpapi_encrypt(plaintext: str) -> str:
+        import ctypes
+        from ctypes import wintypes
+
+        class DATA_BLOB(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+        raw = plaintext.encode("utf-8")
+        in_blob = DATA_BLOB(len(raw), ctypes.create_string_buffer(raw, len(raw)))
+        out_blob = DATA_BLOB()
+        if not ctypes.windll.crypt32.CryptProtectData(ctypes.byref(in_blob), "VS_AI_KEY", None, None, None, 0, ctypes.byref(out_blob)):
+            raise RuntimeError("Windows DPAPI CryptProtectData failed")
+        try:
+            enc_bytes = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+            return "enc:dpapi:" + base64.b64encode(enc_bytes).decode("ascii")
+        finally:
+            ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+
+    @staticmethod
+    def _dpapi_decrypt(b64_payload: str) -> str:
+        import ctypes
+        from ctypes import wintypes
+
+        class DATA_BLOB(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+        raw = base64.b64decode(b64_payload)
+        in_blob = DATA_BLOB(len(raw), ctypes.create_string_buffer(raw, len(raw)))
+        out_blob = DATA_BLOB()
+        if not ctypes.windll.crypt32.CryptUnprotectData(ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob)):
+            raise ValueError("Windows DPAPI CryptUnprotectData failed")
+        try:
+            return ctypes.string_at(out_blob.pbData, out_blob.cbData).decode("utf-8")
+        finally:
+            ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+
+    @staticmethod
+    def _sanitize_error_text(text: Any) -> str:
+        s = str(text or "")
+        s = re.sub(r"([?&]key=)[^&\s]+", r"\1[REDACTED]", s, flags=re.IGNORECASE)
+        s = re.sub(r"AIza[0-9A-Za-z\-_]{16,}", "AIza***REDACTED***", s)
+        return s
+
+    @staticmethod
+    def mask_api_key(api_key: Optional[str]) -> str:
+        raw_k = (api_key or "").strip()
+        if not raw_k:
+            return ""
+        if len(raw_k) > 8:
+            return raw_k[:4] + "..." + raw_k[-4:]
+        return "****"
+
+    @classmethod
+    def classify_api_error(
+        cls,
+        status_code: Optional[int] = None,
+        message: str = "",
+        exc: Optional[Exception] = None,
+        used_oauth: bool = False,
+    ) -> Dict[str, str]:
+        clean_msg = cls._sanitize_error_text(message or (str(exc) if exc else ""))
+        low = clean_msg.lower()
+
+        if status_code is None and exc is not None:
+            if isinstance(exc, urllib.error.HTTPError):
+                status_code = exc.code
+            elif isinstance(exc, (urllib.error.URLError, TimeoutError, OSError)):
+                return {
+                    "error_code": "network_error",
+                    "category": "network",
+                    "message": f"Network error connecting to Gemini API: {clean_msg or 'Host unreachable or timed out'}",
+                }
+
+        if status_code == 429 or any(k in low for k in ("resource_exhausted", "quota", "rate limit", "too many requests")):
+            return {
+                "error_code": "quota_exhausted",
+                "category": "quota",
+                "message": f"Gemini API quota or rate limit exceeded ({status_code or 429}). Check quota or billing in Google AI Studio.",
+            }
+        if used_oauth and status_code in (401, 403):
+            return {
+                "error_code": "vsai_oauth_error",
+                "category": "oauth",
+                "message": f"VS AI Google OAuth credentials rejected ({status_code}). Reconnect Google AI access or configure an API key.",
+            }
+        if status_code in (400, 401, 403) and any(
+            k in low for k in ("api_key_invalid", "api key not valid", "api key expired", "expired", "revoked", "permission_denied", "unauthenticated", "invalid argument", "unauthorized", "forbidden")
+        ) or status_code in (401, 403):
+            return {
+                "error_code": "invalid_key",
+                "category": "api_key",
+                "message": "Invalid, expired, or revoked Gemini API key. Verify your key in Google AI Studio.",
+            }
+        if status_code == 404 or any(k in low for k in ("not found", "not supported for generatecontent", "unsupported model")):
+            return {
+                "error_code": "unsupported_model",
+                "category": "model",
+                "message": f"Configured Gemini model is unsupported or unavailable ({clean_msg or '404 Not Found'}).",
+            }
+        if status_code and status_code >= 500:
+            return {
+                "error_code": "server_error",
+                "category": "server",
+                "message": f"Gemini API temporarily unavailable (HTTP {status_code}).",
+            }
+        if "timed out" in low or "urlopen error" in low or "name or service not known" in low or "getaddrinfo" in low:
+            return {
+                "error_code": "network_error",
+                "category": "network",
+                "message": f"Network error reaching Gemini API: {clean_msg}",
+            }
+        return {
+            "error_code": "api_error",
+            "category": "api",
+            "message": clean_msg or "Unknown Gemini API error.",
+        }
+
     def discover_active_model(self, api_key: str) -> Optional[str]:
-        """Queries models API to discover the latest operational Flash model."""
+        """Queries models API via x-goog-api-key header to discover the latest operational Flash model."""
         if not api_key:
             return None
         try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
-            req = urllib.request.Request(url)
+            url = "https://generativelanguage.googleapis.com/v1beta/models"
+            req = urllib.request.Request(url, headers={"x-goog-api-key": api_key.strip()})
             with urllib.request.urlopen(req, timeout=10) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 available = []
@@ -237,32 +406,149 @@ class GeminiProvider:
                     self.set_active_model(available[0])
                     return available[0]
         except Exception as exc:
-            logger.debug(f"Dynamic model discovery notice: {exc}")
+            logger.debug(f"Dynamic model discovery notice: {self._sanitize_error_text(exc)}")
         return self.DEFAULT_MODEL
 
+    def validate_api_key(
+        self,
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
+        timeout: float = 10.0,
+    ) -> Dict[str, Any]:
+        """Tests Gemini API connectivity and validates key permissions, quota, and model support."""
+        explicit_key = (api_key or "").strip() if api_key is not None else ""
+        test_key = explicit_key or (self.get_api_key() or "")
+        oauth_token = None if explicit_key else self.get_oauth_token()
+
+        if not test_key and not oauth_token:
+            res = {
+                "ok": False,
+                "status": "Key Required",
+                "error_code": "missing_key",
+                "error": "No Gemini API key configured. Enter your API key to connect.",
+                "message": "Please enter your VS AI Key in Settings",
+            }
+            self._last_validation = res
+            return res
+
+        headers = {}
+        used_oauth = False
+        if test_key:
+            headers["x-goog-api-key"] = test_key
+        else:
+            headers["Authorization"] = f"Bearer {oauth_token}"
+            used_oauth = True
+
+        url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100"
+        try:
+            req = urllib.request.Request(url, headers=headers, method="GET")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as h_err:
+            try:
+                err_detail = json.loads(h_err.read().decode("utf-8"))
+                msg = err_detail.get("error", {}).get("message", str(h_err))
+            except Exception:
+                msg = str(h_err)
+            classified = self.classify_api_error(h_err.code, msg, used_oauth=used_oauth)
+            res = {
+                "ok": False,
+                "status": "Validation Failed",
+                "error_code": classified["error_code"],
+                "category": classified["category"],
+                "error": classified["message"],
+                "message": classified["message"],
+            }
+            self._last_validation = res
+            return res
+        except Exception as exc:
+            classified = self.classify_api_error(exc=exc, used_oauth=used_oauth)
+            res = {
+                "ok": False,
+                "status": "Connection Failed",
+                "error_code": classified["error_code"],
+                "category": classified["category"],
+                "error": classified["message"],
+                "message": classified["message"],
+            }
+            self._last_validation = res
+            return res
+
+        available = [
+            m.get("name", "").replace("models/", "")
+            for m in data.get("models", [])
+            if "generateContent" in (m.get("supportedGenerationMethods") or [])
+        ]
+        if model and model.strip() and available and model.strip() not in available:
+            err_msg = f"Requested model '{model.strip()}' is not supported or accessible with this API key."
+            res = {
+                "ok": False,
+                "status": "Unsupported Model",
+                "error_code": "unsupported_model",
+                "category": "model",
+                "error": err_msg,
+                "message": err_msg,
+                "available_models": available[:10],
+            }
+            self._last_validation = res
+            return res
+
+        chosen = self.get_active_model()
+        if available and chosen not in available:
+            chosen = next((m for m in self.FALLBACK_MODELS if m in available), available[0])
+
+        res = {
+            "ok": True,
+            "status": "Ready",
+            "error_code": None,
+            "active_model": "VS AI Fast Core",
+            "resolved_model": chosen,
+            "models_count": len(available),
+            "masked_key": self.mask_api_key(test_key),
+            "message": f"VS AI Engine validated ({len(available)} models accessible).",
+        }
+        self._last_validation = res
+        return res
+
     def get_api_key(self) -> Optional[str]:
-        """Retrieves VS AI API Key from settings, env, or Google OAuth."""
+        """Retrieves VS AI API Key from env or encrypted local SQLite settings."""
+        import contextlib
         env_key = os.environ.get("GEMINI_API_KEY", "").strip() or os.environ.get("VS_AI_KEY", "").strip()
         if env_key:
             return env_key
 
         with self._key_lock:
             try:
-                with sqlite3.connect(self.db_path, timeout=5) as con:
+                with contextlib.closing(sqlite3.connect(self.db_path, timeout=5)) as con:
                     row = con.execute("SELECT value FROM settings WHERE key='gemini_api_key'").fetchone()
-                    if row and row[0] and row[0].strip():
-                        return row[0].strip()
-            except Exception:
-                pass
+                    if row and row[0] and str(row[0]).strip():
+                        dec = self._decrypt_secret(str(row[0]))
+                        return dec.strip() or None
+            except Exception as exc:
+                logger.warning(f"API key read notice: {self._sanitize_error_text(exc)}")
         return None
 
     def set_api_key(self, api_key: str):
+        import contextlib
+        clean = (api_key or "").strip()
+        encrypted = self._encrypt_secret(clean) if clean else ""
         with self._key_lock:
-            with sqlite3.connect(self.db_path, timeout=5) as con:
-                con.execute(
-                    "INSERT INTO settings(key, value) VALUES('gemini_api_key', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    (api_key.strip(),)
-                )
+            with contextlib.closing(sqlite3.connect(self.db_path, timeout=5)) as con:
+                with con:
+                    con.execute(
+                        "INSERT INTO settings(key, value) VALUES('gemini_api_key', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (encrypted,)
+                    )
+            self._cached_key = clean or None
+
+    def clear_api_key(self):
+        import contextlib
+        with self._key_lock:
+            with contextlib.closing(sqlite3.connect(self.db_path, timeout=5)) as con:
+                with con:
+                    con.execute("DELETE FROM settings WHERE key='gemini_api_key'")
+            self._cached_key = None
+            self._last_validation = {}
 
     def get_oauth_token(self) -> Optional[str]:
         """Retrieves active Google OAuth access token if connected with AI scopes."""
@@ -286,21 +572,44 @@ class GeminiProvider:
             logger.debug(f"OAuth token check notice: {exc}")
         return None
 
-    def check_health(self) -> Dict[str, Any]:
-        """Validates API Key readiness and connectivity."""
+    def check_health(self, live_verify: bool = False) -> Dict[str, Any]:
+        """Validates API Key readiness and optionally verifies live Gemini connectivity."""
         api_key = self.get_api_key()
         oauth_token = self.get_oauth_token()
         has_auth = bool(api_key or oauth_token)
-        model = self.get_active_model()
+
+        if live_verify:
+            val_res = self.validate_api_key(api_key=api_key)
+            return {
+                "online": bool(val_res.get("ok")),
+                "provider": "VS AI",
+                "active_model": "VS AI Fast Core",
+                "resolved_model": val_res.get("resolved_model") or self.get_active_model(),
+                "has_api_key": bool(api_key),
+                "has_oauth": bool(oauth_token),
+                "masked_key": self.mask_api_key(api_key),
+                "status": val_res.get("status", "Ready" if val_res.get("ok") else "Validation Failed"),
+                "error_code": val_res.get("error_code"),
+                "message": val_res.get("message", ""),
+            }
+
+        last_err_code = self._last_validation.get("error_code") if self._last_validation else None
+        status = "Ready" if has_auth else "Key Required"
+        msg = "VS AI Engine Connected & Operational" if has_auth else "Please enter your VS AI Key in Settings"
+        if has_auth and self._last_validation and self._last_validation.get("ok") is False:
+            status = self._last_validation.get("status", "Attention Required")
+            msg = self._last_validation.get("message", msg)
 
         res = {
-            "online": has_auth,
+            "online": has_auth and (last_err_code not in ("invalid_key", "vsai_oauth_error")),
             "provider": "VS AI",
             "active_model": "VS AI Fast Core",
             "has_api_key": bool(api_key),
             "has_oauth": bool(oauth_token),
-            "status": "Ready" if has_auth else "Key Required",
-            "message": "VS AI Engine Connected & Operational" if has_auth else "Please enter your VS AI Key in Settings"
+            "masked_key": self.mask_api_key(api_key),
+            "status": status,
+            "error_code": last_err_code,
+            "message": msg,
         }
         return res
 
@@ -566,7 +875,9 @@ class GeminiProvider:
             }
 
         headers = {"Content-Type": "application/json"}
-        if oauth_token and not api_key:
+        if api_key:
+            headers["x-goog-api-key"] = api_key
+        elif oauth_token:
             headers["Authorization"] = f"Bearer {oauth_token}"
 
         payload = self._build_payload(prompt, system_instruction, history, attachments, temperature)
@@ -580,10 +891,7 @@ class GeminiProvider:
         last_error = ""
 
         for candidate in candidates:
-            if api_key:
-                model_url = f"{self.API_BASE}/{candidate}:generateContent?key={api_key}"
-            else:
-                model_url = f"{self.API_BASE}/{candidate}:generateContent"
+            model_url = f"{self.API_BASE}/{candidate}:generateContent"
 
             for attempt in range(2):
                 try:
@@ -646,24 +954,30 @@ class GeminiProvider:
                         msg = err_detail.get("error", {}).get("message", str(h_err))
                     except Exception:
                         msg = str(h_err)
-                    last_error = msg
+                    classified = self.classify_api_error(h_err.code, msg, used_oauth=(not api_key and bool(oauth_token)))
+                    last_error = classified["message"]
 
-                    if h_err.code in (500, 502, 503, 504, 429, 404) or "demand" in msg.lower() or "exhausted" in msg.lower() or "rate" in msg.lower() or "internal" in msg.lower():
-                        logger.info(f"Model {candidate} busy/throttled ({h_err.code}: {msg}). Trying next candidate...")
-                        if attempt == 0:
+                    if classified["error_code"] in ("invalid_key", "vsai_oauth_error"):
+                        self._last_validation = {"ok": False, **classified}
+                        return {"ok": False, "error_code": classified["error_code"], "error": classified["message"]}
+
+                    if h_err.code in (500, 502, 503, 504, 429, 404) or classified["error_code"] in ("quota_exhausted", "unsupported_model", "server_error"):
+                        logger.info(f"Model {candidate} busy/unavailable ({h_err.code}: {self._sanitize_error_text(msg)}). Trying next candidate...")
+                        if attempt == 0 and h_err.code not in (404, 429):
                             time.sleep(0.3)
                             continue
                         break
 
-                    return {"ok": False, "error": f"VS AI notice ({h_err.code}): {msg}"}
+                    return {"ok": False, "error_code": classified["error_code"], "error": classified["message"]}
                 except Exception as exc:
-                    last_error = str(exc)
+                    classified = self.classify_api_error(exc=exc, used_oauth=(not api_key and bool(oauth_token)))
+                    last_error = classified["message"]
                     if "timed out" in str(exc).lower():
                         if attempt == 0:
                             time.sleep(0.4)
                             continue
                         break
-                    return {"ok": False, "error": f"Failed to connect to VS AI service: {str(exc)}"}
+                    return {"ok": False, "error_code": classified["error_code"], "error": classified["message"]}
 
         return {
             "ok": False,
@@ -690,7 +1004,9 @@ class GeminiProvider:
             return
 
         headers = {"Content-Type": "application/json"}
-        if oauth_token and not api_key:
+        if api_key:
+            headers["x-goog-api-key"] = api_key
+        elif oauth_token:
             headers["Authorization"] = f"Bearer {oauth_token}"
 
         payload = self._build_payload(prompt, system_instruction, history, attachments, temperature)
@@ -704,10 +1020,7 @@ class GeminiProvider:
         last_error = ""
 
         for candidate in candidates:
-            if api_key:
-                model_url = f"{self.API_BASE}/{candidate}:streamGenerateContent?alt=sse&key={api_key}"
-            else:
-                model_url = f"{self.API_BASE}/{candidate}:streamGenerateContent?alt=sse"
+            model_url = f"{self.API_BASE}/{candidate}:streamGenerateContent?alt=sse"
 
             token_yielded = False
             current_accumulated = []
@@ -820,17 +1133,39 @@ class GeminiProvider:
             "error": f"VS AI servers are currently experiencing peak demand across model pools ({last_error}). Please click 'Retry Query' below to resend."
         }
 
-    def generate_json(self, prompt: str, system_instruction: Optional[str] = None) -> Dict[str, Any]:
-        """Calls VS AI with strict JSON response configuration across fallback models."""
+    def generate_json(
+        self,
+        prompt: str,
+        system_instruction: Optional[str] = None,
+        images: Optional[List[Tuple[bytes, str]]] = None,
+    ) -> Dict[str, Any]:
+        """Calls VS AI with strict JSON response configuration across fallback models (supports optional multimodal images)."""
         api_key = self.get_api_key()
         oauth_token = self.get_oauth_token()
 
         if not api_key and not oauth_token:
-            return {"ok": False, "error": "VS AI key is not configured"}
+            return {"ok": False, "error_code": "missing_key", "error": "VS AI key is not configured"}
 
         headers = {"Content-Type": "application/json"}
-        payload = {
-            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        used_oauth = False
+        if api_key:
+            headers["x-goog-api-key"] = api_key
+        elif oauth_token:
+            headers["Authorization"] = f"Bearer {oauth_token}"
+            used_oauth = True
+
+        parts: List[Dict[str, Any]] = [{"text": prompt}]
+        for img_bytes, mime_type in (images or []):
+            if img_bytes:
+                parts.append({
+                    "inline_data": {
+                        "mime_type": mime_type or "image/png",
+                        "data": base64.b64encode(img_bytes).decode("ascii"),
+                    }
+                })
+
+        payload: Dict[str, Any] = {
+            "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {
                 "temperature": 0.1,
                 "response_mime_type": "application/json"
@@ -846,17 +1181,15 @@ class GeminiProvider:
                 candidates.append(fb)
 
         last_error = ""
+        last_error_code = "api_error"
 
         for candidate in candidates:
-            if api_key:
-                model_url = f"{self.API_BASE}/{candidate}:generateContent?key={api_key}"
-            else:
-                model_url = f"{self.API_BASE}/{candidate}:generateContent"
+            model_url = f"{self.API_BASE}/{candidate}:generateContent"
 
             for attempt in range(2):
                 try:
                     req = urllib.request.Request(model_url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-                    with urllib.request.urlopen(req, timeout=25) as resp:
+                    with urllib.request.urlopen(req, timeout=35) as resp:
                         data = json.loads(resp.read().decode("utf-8"))
                         text = data["candidates"][0]["content"]["parts"][0]["text"]
                         if candidate != active_model:
@@ -868,22 +1201,30 @@ class GeminiProvider:
                         msg = err_detail.get("error", {}).get("message", str(h_err))
                     except Exception:
                         msg = str(h_err)
-                    last_error = msg
+                    classified = self.classify_api_error(h_err.code, msg, used_oauth=used_oauth)
+                    last_error = classified["message"]
+                    last_error_code = classified["error_code"]
 
-                    if h_err.code in (503, 429, 404) or "demand" in msg.lower() or "exhausted" in msg.lower():
-                        if attempt == 0:
-                            time.sleep(0.5)
+                    if classified["error_code"] in ("invalid_key", "vsai_oauth_error"):
+                        self._last_validation = {"ok": False, **classified}
+                        return {"ok": False, "error_code": classified["error_code"], "error": classified["message"]}
+
+                    if h_err.code in (500, 502, 503, 504, 429, 404) or classified["error_code"] in ("quota_exhausted", "unsupported_model", "server_error"):
+                        if attempt == 0 and h_err.code not in (404, 429):
+                            time.sleep(0.4)
                             continue
                         break
-                    return {"ok": False, "error": f"VS AI notice ({h_err.code}): {msg}"}
+                    return {"ok": False, "error_code": classified["error_code"], "error": classified["message"]}
                 except Exception as exc:
-                    last_error = str(exc)
-                    if attempt == 0:
-                        time.sleep(0.5)
+                    classified = self.classify_api_error(exc=exc, used_oauth=used_oauth)
+                    last_error = classified["message"]
+                    last_error_code = classified["error_code"]
+                    if attempt == 0 and classified["error_code"] == "network_error":
+                        time.sleep(0.4)
                         continue
                     break
 
-        return {"ok": False, "error": f"VS AI engine busy: {last_error}"}
+        return {"ok": False, "error_code": last_error_code, "error": last_error or "VS AI engine busy"}
 
 
 # ============================================================

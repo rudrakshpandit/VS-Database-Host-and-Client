@@ -16,7 +16,7 @@ from pathlib import Path
 from decimal import Decimal
 
 # Ensure app root in sys.path
-APP_ROOT = Path(__file__).resolve().parent
+APP_ROOT = Path(__file__).resolve().parent.parent
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
@@ -80,9 +80,13 @@ class TestAutomationSuite(unittest.TestCase):
         self.assertEqual(res["calculated_difference"], 0.0)
 
     def test_pdf_bank_statement_parser_5_pages(self):
-        pdf_path = Path("data/automation_uploads/01ce3723_sample_bank_statement_5_pages.pdf")
+        pdf_path = APP_ROOT / "data/automation_uploads/01ce3723_sample_bank_statement_5_pages.pdf"
         if not pdf_path.exists():
-            return
+            self.skipTest(f"Sample PDF fixture not found: {pdf_path}")
+        try:
+            import fitz  # noqa: F401
+        except ImportError:
+            self.skipTest("PyMuPDF (fitz) is not installed in this Python environment")
         res = BankStatementParser.parse_file(pdf_path, "sample_bank_statement_5_pages.pdf")
         self.assertTrue(res["ok"])
         self.assertEqual(res["count"], 75)

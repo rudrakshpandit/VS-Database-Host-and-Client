@@ -41,7 +41,7 @@ function startRealtimeSync() {
             usersPage().catch(() => {});
           }
           // Only re-sync permissions if needed
-          if (current === 'setup' || current === 'users') {
+          if (current === 'setup' || current === 'settings' || current === 'users') {
             api('/api/auth/status').then(st => {
               if (st && st.user) {
                 currentUser = st.user;
@@ -66,21 +66,37 @@ function applyUserPermissions() {
     if (btn) btn.style.display = allowed ? 'flex' : 'none';
   };
 
+  const canDrive = isHost || perms.can_access_drive !== false;
+  const canBackup = isHost || perms.can_access_backup !== false;
+  const canSetup = isHost || perms.can_access_setup !== false;
+  const canSettings = canDrive || canBackup || canSetup;
+
   toggleNav('clients', isHost || perms.can_access_clients !== false);
   toggleNav('automation', isHost || perms.can_access_automation !== false);
   toggleNav('vs-ai', isHost || perms.can_access_vs_ai !== false);
-  toggleNav('backup', isHost || perms.can_access_backup !== false);
-  toggleNav('setup', isHost || perms.can_access_setup !== false);
+  toggleNav('settings', canSettings);
   toggleNav('pdf-studio', isHost || perms.can_access_pdf_studio !== false);
-  toggleNav('drive', isHost || perms.can_access_drive !== false);
   toggleNav('users', isHost);
 
   // If currently active page is now forbidden, safely redirect to dashboard
   if (!isHost) {
     if (current === 'automation' && perms.can_access_automation === false) { current = 'dashboard'; render(); }
     if (current === 'vs-ai' && perms.can_access_vs_ai === false) { current = 'dashboard'; render(); }
-    if (current === 'backup' && perms.can_access_backup === false) { current = 'dashboard'; render(); }
-    if (current === 'setup' && perms.can_access_setup === false) { current = 'dashboard'; render(); }
+    if (current === 'settings') {
+      if (!canSettings) {
+        current = 'dashboard';
+        render();
+      } else if (
+        (settingsSubTab === 'drive' && !canDrive) ||
+        (settingsSubTab === 'backup' && !canBackup) ||
+        (settingsSubTab === 'setup' && !canSetup)
+      ) {
+        settingsSubTab = canDrive ? 'drive' : (canBackup ? 'backup' : 'setup');
+        render();
+      }
+    }
+    if (current === 'backup' && !canBackup) { current = 'dashboard'; render(); }
+    if (current === 'setup' && !canSetup) { current = 'dashboard'; render(); }
     if (current === 'users') { current = 'dashboard'; render(); }
   }
 }
@@ -323,7 +339,7 @@ function openUserPermissionsModal(userId, fullName, currentPerms = {}) {
     windowDragCounter = 0;
 
     // If dropped directly into a specialized modal/element with its own ondrop handler, let it handle
-    if (e.target && (e.target.closest('#merge-dropzone') || e.target.closest('#insert-dropzone') || e.target.closest('#save-dropzone') || e.target.closest('#pdf-studio-open-dropzone'))) {
+    if (e.target && (e.target.closest('#merge-dropzone') || e.target.closest('#insert-dropzone') || e.target.closest('#save-dropzone') || e.target.closest('#pdf-studio-open-dropzone') || e.target.closest('#auto-statement-dropzone') || e.target.closest('#auto-inv-dropzone'))) {
       return;
     }
 
@@ -1259,7 +1275,7 @@ const api = async (path, options = {}) => {
     : path;
   const t0 = (typeof performance !== 'undefined') ? performance.now() : Date.now();
   const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-  const timeoutMs = options.timeout || (path.startsWith('/api/ai') ? 120000 : (path.startsWith('/api/pdf-studio') ? 60000 : 30000));
+  const timeoutMs = options.timeout || ((path.startsWith('/api/ai') || path.startsWith('/api/automation/')) ? 120000 : (path.startsWith('/api/pdf-studio') ? 60000 : 30000));
   let timeoutId = null;
   if (controller) {
     timeoutId = setTimeout(() => {
@@ -1343,7 +1359,7 @@ function formatBytes(bytes, decimals = 1) {
   return parseFloat((bytes / Math.pow(k, idx)).toFixed(dm)) + ' ' + sizes[idx];
 }
 
-let current = 'dashboard', settings = {}, clients = [], rules = { services: [], periods: [] }, currentUser = null, firmTypes = [];
+let current = 'dashboard', settingsSubTab = 'drive', settings = {}, clients = [], rules = { services: [], periods: [] }, currentUser = null, firmTypes = [];
 const content = document.querySelector('#content');
 const authRoot = document.querySelector('#auth-modal-root');
 const message = (text, error = false) => `<div class="notice ${error ? 'error' : ''}">${text}</div>`;
@@ -1357,6 +1373,7 @@ const PAGE_META = {
   studio: ["Studio", "Merge, split, protect and edit PDFs"],
   'vs-ai': ["VS AI", "Statutory legal and tax copilot for Chartered Accountants"],
   ai: ["VS AI", "Statutory legal and tax copilot for Chartered Accountants"],
+  settings: ["Settings", "Drive sharing, backup & restore, and system setup"],
   drive: ["Drive Sharing", "Client portals on Google Drive"],
   backup: ["Backup & Restore", "Protect your database, clients and settings"],
   automation: ["Automation", "Bank statement to Tally import & accounting copilot"],
@@ -1424,6 +1441,13 @@ function nav() {
 
 function navigateTo(page) {
   if (!page) return;
+  if (page === 'drive' || page === 'backup' || page === 'setup') {
+    settingsSubTab = page;
+    current = 'settings';
+    window.location.hash = 'settings';
+    nav();
+    return;
+  }
   current = page;
   window.location.hash = page;
   nav();
@@ -2769,9 +2793,30 @@ function initSidebarCollapse() {
     }
 
     // Trigger window resize event so responsive cards and sub-engines fluidly adapt
-    setTimeout(() => {
+    const sideEl = document.querySelector('.side');
+    let resizeTimer = null;
+    const fireResize = () => {
+      if (resizeTimer) {
+        clearTimeout(resizeTimer);
+        resizeTimer = null;
+      }
       window.dispatchEvent(new Event('resize'));
-    }, 250);
+    };
+    if (sideEl) {
+      const onTransitionEnd = (ev) => {
+        if (ev.target === sideEl && ev.propertyName === 'width') {
+          sideEl.removeEventListener('transitionend', onTransitionEnd);
+          fireResize();
+        }
+      };
+      sideEl.addEventListener('transitionend', onTransitionEnd);
+      resizeTimer = setTimeout(() => {
+        sideEl.removeEventListener('transitionend', onTransitionEnd);
+        fireResize();
+      }, 310);
+    } else {
+      resizeTimer = setTimeout(fireResize, 310);
+    }
   }
 
   // Restore state from localStorage ('vs_sidebar_collapsed')
@@ -3636,7 +3681,7 @@ async function load() {
   }
 }
 
-function setup() {
+function setup(targetEl = content) {
   const isClient = (window.__vsIsClientMode === true || currentUser?.role !== 'host');
   const curMode = settings.google_drive_mode || 'backup_and_client';
   const localVal = settings.local_root || 'D:\\Code Trial';
@@ -3648,7 +3693,7 @@ function setup() {
   const isSettingsUnlocked = sessionStorage.getItem('vs-settings-unlock-token');
   const isLockedStaff = (currentUser?.role !== 'host' && currentUser?.permissions?.can_edit_settings !== true && !isSettingsUnlocked);
 
-  content.innerHTML = `
+  targetEl.innerHTML = `
     ${isLockedStaff ? `
     <div class="glass card" style="background:rgba(254,243,199,0.92);border:1.5px solid rgba(245,158,11,0.7);margin-bottom:18px;padding:16px 20px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
       <div>
@@ -4387,7 +4432,7 @@ function setup() {
         api('/api/setup/fresh-start', { method: 'POST', body: '{}' })
           .then(r => {
             alert(r.message || 'Fresh start completed.');
-            setup();
+            setup(targetEl);
           })
           .catch(e => alert(e.message));
       }
@@ -4396,7 +4441,7 @@ function setup() {
 
   // Handle staff settings lockdown
   if (isLockedStaff) {
-    content.querySelectorAll('input:not(#btn-request-settings-unlock), select, textarea, button.primary, #btn-fresh-start').forEach(el => {
+    targetEl.querySelectorAll('input:not(#btn-request-settings-unlock), select, textarea, button.primary, #btn-fresh-start').forEach(el => {
       if (el.id !== 'btn-request-settings-unlock') {
         el.disabled = true;
         el.style.opacity = '0.65';
@@ -4416,7 +4461,7 @@ function setup() {
       if (res && res.ok && res.unlock_token) {
         sessionStorage.setItem('vs-settings-unlock-token', res.unlock_token);
         alert('✓ Host Authorization Verified! Settings modification unlocked for this session.');
-        setup();
+        setup(targetEl);
       } else {
         alert(res.error || 'Invalid or expired Unlock PIN.');
       }
@@ -7544,9 +7589,695 @@ function save() {
   }
 }
 
-async function drive() {
+// ==========================================================================
+// Save-to-Client 75% Dedicated Modal & Success Animation System
+// ==========================================================================
+async function openSavePopup({ filePath = '', fileName = '', clientFileNo = '', stagedFile = null } = {}) {
+  const existing = document.getElementById('vs-save-modal-overlay');
+  if (existing) {
+    existing.classList.remove('closing');
+    existing.classList.add('active');
+    if (window._modalSaveAddIncomingFiles && (filePath || fileName || stagedFile)) {
+      await window._modalSaveAddIncomingFiles([{
+        name: fileName || (filePath ? filePath.split(/[\\/]/).pop() : 'document.pdf'),
+        source_local_path: filePath || '',
+        staged_file_id: stagedFile?.staged_file_id,
+        is_pdf: (fileName || filePath || '').toLowerCase().endsWith('.pdf')
+      }]);
+    }
+    return existing;
+  }
+
+  const initialBadge = fileName || (filePath ? filePath.split(/[\\/]/).pop() : 'Save Staging');
+
+  const overlay = document.createElement('div');
+  overlay.id = 'vs-save-modal-overlay';
+  overlay.className = 'vs-save-modal-overlay';
+  overlay.innerHTML = `
+    <div class="vs-save-modal-card" role="dialog" aria-modal="true" aria-labelledby="vs-save-modal-title">
+      <header class="vs-save-modal-header">
+        <div class="vs-save-modal-title-group">
+          <h2 class="vs-save-modal-title" id="vs-save-modal-title">
+            <svg class="i" style="width:20px;height:20px;stroke:#4f46e5;fill:none;" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
+              <polyline points="17 21 17 13 7 13 7 21"></polyline>
+              <polyline points="7 3 7 8 15 8"></polyline>
+            </svg>
+            Save to Client
+          </h2>
+          <span class="vs-save-modal-badge" id="modal-save-file-badge">
+            <svg class="i" style="width:12px;height:12px;stroke:currentColor;fill:none;" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+              <polyline points="14 2 14 8 20 8"></polyline>
+            </svg>
+            <span id="modal-save-badge-label">${escapeHtml(initialBadge)}</span>
+          </span>
+        </div>
+        <button type="button" class="vs-save-modal-close-btn" id="vs-save-modal-close-btn" aria-label="Close Save Modal" title="Close">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </header>
+      <div class="vs-save-modal-body" id="vs-save-modal-content"></div>
+    </div>
+  `;
+
+  document.body.appendChild(overlay);
+  requestAnimationFrame(() => overlay.classList.add('active'));
+
+  const closeModal = () => {
+    overlay.classList.remove('active');
+    overlay.classList.add('closing');
+    setTimeout(() => {
+      overlay.remove();
+      window._modalSaveAddIncomingFiles = null;
+    }, 280);
+  };
+
+  overlay.querySelector('#vs-save-modal-close-btn').onclick = closeModal;
+  overlay.addEventListener('click', (e) => {
+    if (e.target === overlay) closeModal();
+  });
+
+  const onKeyEscape = (e) => {
+    if (e.key === 'Escape') {
+      closeModal();
+      window.removeEventListener('keydown', onKeyEscape);
+    }
+  };
+  window.addEventListener('keydown', onKeyEscape);
+
+  await mountSaveModalUI(overlay.querySelector('#vs-save-modal-content'), {
+    filePath,
+    fileName,
+    clientFileNo,
+    stagedFile,
+    updateBadge: (txt) => {
+      const lbl = overlay.querySelector('#modal-save-badge-label');
+      if (lbl) lbl.textContent = txt;
+    },
+    onSaved: async (saveCount) => {
+      if (typeof showGlassmorphicSuccessAnimation === 'function') {
+        await showGlassmorphicSuccessAnimation(
+          saveCount === 1 ? 'File Saved Successfully' : `${saveCount} Files Saved Successfully`,
+          1800
+        );
+      }
+      closeModal();
+    }
+  });
+
+  return overlay;
+}
+window.openSavePopup = openSavePopup;
+window.__internalOpenSavePopup = openSavePopup;
+
+async function mountSaveModalUI(container, options = {}) {
+  let selectedFiles = [];
+  let canonicalTree = [];
+  let navPath = '';
+  let selectedTargetFolder = '';
+
+  container.innerHTML = `
+    <!-- DRAG AND DROP ZONE -->
+    <div id="modal-save-dropzone" class="dropzone" style="border: 1px dashed var(--line); border-radius: 12px; padding: 22px 16px; text-align: center; background: rgba(255, 255, 255, 0.7); cursor: pointer; transition: all 0.15s ease;">
+      <div style="margin-bottom: 6px;">
+        <svg class="i" style="width:28px;height:28px;stroke:var(--pc, #4f46e5);fill:none;" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+          <polyline points="17 8 12 3 7 8"></polyline>
+          <line x1="12" y1="3" x2="12" y2="15"></line>
+        </svg>
+      </div>
+      <h3 style="margin: 0 0 4px 0; font-size: 14px; font-weight: 700; color: var(--tx);">Drag & Drop Documents Here</h3>
+      <p style="margin: 0 0 10px 0; font-size: 11.5px; color: var(--muted);">PDF, Excel, Word, CSV, ZIP, JSON, Images</p>
+      <span id="modal-save-file-label" class="btn p" style="min-height:32px;font-size:11.5px;padding:0 14px;border-radius:8px;">Choose Files from Computer</span>
+      <input type="file" id="modal-file-input" multiple style="display:none;">
+    </div>
+
+    <!-- SELECTED FILES LIST -->
+    <div id="modal-selected-files-container" style="display:none;">
+      <div style="font-size:12px;font-weight:700;color:var(--tx2);margin-bottom:6px;">Selected Documents:</div>
+      <div id="modal-selected-files-list" style="display:flex;flex-direction:column;gap:6px;"></div>
+    </div>
+
+    <!-- CLIENT & STORAGE -->
+    <div class="grid" style="margin-top:0;display:grid;grid-template-columns:2fr 1fr;gap:12px;">
+      <div>
+        <label style="font-size:12px;font-weight:700;margin-bottom:4px;display:block;">Select Client *</label>
+        <input type="text" id="modal-client-search-filter" placeholder="Search client by name or file no..." style="margin-bottom:6px;width:100%;padding:8px 12px;border-radius:8px;border:1px solid var(--line);background:#ffffff;font-size:12px;" />
+        <select id="modal-client" style="width:100%;padding:8px 12px;border-radius:8px;border:1px solid var(--line);font-size:12px;background:#ffffff;">
+          <option value="">Select client…</option>
+          ${clients.map(c => `<option value="${escapeHtml(c.file_no)}">${escapeHtml(c.name)} (${escapeHtml(c.file_no)})</option>`).join('')}
+        </select>
+      </div>
+      <div>
+        <label style="font-size:12px;font-weight:700;margin-bottom:4px;display:block;">Storage Location</label>
+        <select id="modal-storage-kind" style="width:100%;padding:8px 12px;border-radius:8px;border:1px solid var(--line);font-size:12px;background:#ffffff;">
+          <option value="local">Local Storage</option>
+          <option value="drive">Google Drive</option>
+        </select>
+      </div>
+    </div>
+
+    <!-- DIRECT FOLDER DESTINATION NAVIGATOR -->
+    <div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <label style="margin:0;font-size:12px;font-weight:700;">Destination Folder *</label>
+        <span id="modal-folder-status-tag" style="font-size:11px;color:#2563eb;font-weight:700;">Client Folders</span>
+      </div>
+      
+      <div id="modal-selected-folder-box" style="background:var(--glass2);border:1px solid var(--line);border-radius:12px;padding:8px 14px;display:flex;align-items:center;justify-content:space-between;font-size:12px;margin-bottom:8px;">
+        <div style="display:flex;align-items:center;gap:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+          <svg class="i" style="width:16px;height:16px;stroke:#2563eb;fill:none;" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+          </svg>
+          <strong id="modal-selected-folder-label" style="color:#2563eb;">/ (Client Root)</strong>
+        </div>
+        <button id="modal-btn-reset-folder" type="button" class="btn" style="min-height:26px;padding:0 10px;font-size:11px;display:none;">Root</button>
+      </div>
+
+      <div id="modal-folder-navigator" style="border:1px solid var(--line);border-radius:14px;background:var(--glass2);padding:10px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid var(--line);gap:8px;flex-wrap:wrap;">
+          <button id="modal-folder-nav-up" type="button" class="btn" style="min-height:28px;font-size:11px;padding:2px 10px;" disabled>&larr; Up</button>
+          <span id="modal-folder-nav-crumb" style="font-size:12px;font-weight:600;color:var(--tx);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">/ (Client Root)</span>
+          <button id="modal-folder-nav-add-folder" type="button" class="btn secondary" style="min-height:28px;font-size:11px;padding:2px 10px;display:inline-flex;align-items:center;gap:4px;" title="Create new subfolder in current directory">
+            <svg class="i" style="width:12px;height:12px;stroke:currentColor;fill:none;" viewBox="0 0 24 24" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>+ Add Folder
+          </button>
+          <button id="modal-folder-nav-select-this" type="button" class="btn p" style="min-height:28px;font-size:11px;padding:2px 12px;">
+            <svg class="i" style="width:12px;height:12px;stroke:currentColor;fill:none;" viewBox="0 0 24 24" stroke-width="2"><polyline points="20 6 9 17 4 12"></polyline></svg>Select This Folder
+          </button>
+        </div>
+        <div id="modal-folder-nav-list" style="max-height:160px;overflow-y:auto;">
+          <div style="padding:14px;font-size:12px;color:var(--muted);text-align:center;">Select a client above to view and pick folders</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- DOCUMENT METADATA: Category, Period & Tags -->
+    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;">
+      <div>
+        <label style="font-size:12px;font-weight:700;margin-bottom:4px;display:block;">Category / Document Type</label>
+        <select id="modal-doc-category" style="width:100%;padding:8px 12px;border-radius:8px;border:1px solid var(--line);font-size:12px;background:#ffffff;">
+          <option value="General" selected>General</option>
+          <option value="Accounts">Accounts & Financial Statements</option>
+          <option value="Income Tax">Income Tax</option>
+          <option value="GST">Goods & Services Tax (GST)</option>
+          <option value="Audit">Audit & Assurance</option>
+          <option value="ROC / MCA">ROC / MCA Filings</option>
+          <option value="Legal & Deeds">Legal & Deeds</option>
+          <option value="Banking">Banking & Loans</option>
+          <option value="Payroll">Payroll & HR</option>
+          <option value="Compliance">Statutory Compliance</option>
+          <option value="Miscellaneous">Miscellaneous</option>
+        </select>
+      </div>
+      <div>
+        <label style="font-size:12px;font-weight:700;margin-bottom:4px;display:block;">Document Period (FY)</label>
+        <input type="text" id="modal-doc-period" placeholder="e.g. FY 2024-25" style="width:100%;padding:8px 12px;border-radius:8px;border:1px solid var(--line);font-size:12px;background:#ffffff;" />
+      </div>
+      <div>
+        <label style="font-size:12px;font-weight:700;margin-bottom:4px;display:block;">Tags / Labels</label>
+        <input type="text" id="modal-doc-tags" placeholder="e.g. Return, Notice, Signed" style="width:100%;padding:8px 12px;border-radius:8px;border:1px solid var(--line);font-size:12px;background:#ffffff;" />
+      </div>
+    </div>
+
+    <!-- STORAGE & PORTAL OPTIONS -->
+    <div class="actions storage-options-row" style="margin-top:4px;display:flex;flex-wrap:wrap;gap:14px;align-items:center;">
+      <label class="check" style="font-size:12px;display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="modal-save-local" checked> Save to local storage</label>
+      <label class="check" id="modal-save-drive-label" style="font-size:12px;display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="modal-save-drive" checked> Copy to Google Drive (Office Storage)</label>
+      <label class="check" style="font-size:12px;display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="modal-practive"> Queue visible Practive upload</label>
+    </div>
+
+    <!-- ACTION BUTTON & RESULT -->
+    <div style="margin-top:4px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+      <button type="button" class="btn p vs-save-modal-submit-btn" id="modal-btn-save-doc" style="min-height:42px;padding:10px 28px;font-size:13.5px;font-weight:700;display:inline-flex;align-items:center;gap:8px;">
+        <svg class="i" style="width:16px;height:16px;stroke:currentColor;fill:none;" viewBox="0 0 24 24" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
+          <polyline points="17 21 17 13 7 13 7 21"></polyline>
+          <polyline points="7 3 7 8 15 8"></polyline>
+        </svg>
+        Save to Client Folder
+      </button>
+      <div id="modal-save-result" style="flex:1;"></div>
+    </div>
+  `;
+
+  const mfield = id => container.querySelector('#' + id);
+  const dropzone = mfield('modal-save-dropzone');
+  const fileInput = mfield('modal-file-input');
+  const filesContainer = mfield('modal-selected-files-container');
+  const filesList = mfield('modal-selected-files-list');
+  const fileLabel = mfield('modal-save-file-label');
+  const clientSearchFilter = mfield('modal-client-search-filter');
+  const clientSelect = mfield('modal-client');
+  const storageSelect = mfield('modal-storage-kind');
+  const folderCrumb = mfield('modal-folder-nav-crumb');
+  const folderListEl = mfield('modal-folder-nav-list');
+  const selectedFolderLabel = mfield('modal-selected-folder-label');
+  const resetFolderBtn = mfield('modal-btn-reset-folder');
+  const navUpBtn = mfield('modal-folder-nav-up');
+  const selectThisBtn = mfield('modal-folder-nav-select-this');
+  const addFolderBtn = mfield('modal-folder-nav-add-folder');
+  const saveBtn = mfield('modal-btn-save-doc');
+  const result = mfield('modal-save-result');
+
+  // Load clients if not yet cached
+  if (!clients || clients.length === 0) {
+    try {
+      const cl = await api('/api/clients');
+      if (Array.isArray(cl)) clients = cl;
+    } catch (_) {}
+  }
+  renderClientOptions();
+
+  function renderClientOptions(query = '') {
+    const q = query.trim().toLowerCase();
+    const filtered = clients.filter(c => !q || (c.name || '').toLowerCase().includes(q) || (c.file_no || '').toLowerCase().includes(q));
+    clientSelect.innerHTML = '<option value="">Select client…</option>' +
+      filtered.map(c => `<option value="${escapeHtml(c.file_no)}">${escapeHtml(c.name)} (${escapeHtml(c.file_no)})</option>`).join('');
+  }
+
+  if (clientSearchFilter) {
+    let debounce = null;
+    clientSearchFilter.oninput = (e) => {
+      clearTimeout(debounce);
+      debounce = setTimeout(() => renderClientOptions(e.target.value), 120);
+    };
+  }
+
+  clientSelect.onchange = async () => {
+    if (clientSelect.value) {
+      await loadTree(clientSelect.value);
+    } else {
+      canonicalTree = [];
+      navPath = '';
+      renderNav();
+    }
+  };
+
+  async function loadTree(fno) {
+    if (!fno) {
+      canonicalTree = [];
+      navPath = '';
+      renderNav();
+      return;
+    }
+    folderListEl.innerHTML = '<div style="padding:14px;font-size:12px;color:var(--muted);text-align:center;">Loading folder structure...</div>';
+    try {
+      const storageKind = storageSelect ? storageSelect.value : 'local';
+      const res = await api(`/api/client-folders/${encodeURIComponent(fno)}/tree?storage_kind=${storageKind}`);
+      canonicalTree = res?.tree || [];
+      navPath = '';
+      renderNav();
+    } catch (err) {
+      canonicalTree = [];
+      folderListEl.innerHTML = `<div style="padding:14px;font-size:12px;color:#dc2626;text-align:center;">Cannot load folders: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function findSubNode(nodes, p) {
+    if (!p) return { children: nodes };
+    const parts = p.split('/');
+    let curr = nodes;
+    let target = null;
+    for (const part of parts) {
+      if (!curr) return null;
+      target = curr.find(n => n.name === part && n.type === 'folder');
+      if (!target) return null;
+      curr = target.children;
+    }
+    return target;
+  }
+
+  function renderNav() {
+    folderCrumb.textContent = navPath ? `/${navPath}` : '/ (Client Root)';
+    navUpBtn.disabled = !navPath;
+
+    if (!clientSelect.value) {
+      folderListEl.innerHTML = '<div style="padding:16px;font-size:12px;color:var(--muted);text-align:center;">Please select a client above to view folders.</div>';
+      return;
+    }
+
+    const node = findSubNode(canonicalTree, navPath);
+    const folders = (node && node.children) ? node.children.filter(n => n.type === 'folder' && !(n.name || '').toLowerCase().includes('client shared folder') && !(n.relative_path || '').toLowerCase().includes('client shared folder')) : [];
+
+    if (folders.length === 0) {
+      folderListEl.innerHTML = '<div style="padding:14px;font-size:12px;color:var(--muted);text-align:center;">No subfolders here. Click "+ Add Folder" or save into this folder.</div>';
+      return;
+    }
+
+    folderListEl.innerHTML = `
+      <div style="display:flex;flex-direction:column;gap:4px;">
+        ${folders.map(f => `
+          <div class="modal-folder-item" data-folder="${escapeHtml(f.name)}" style="display:flex;align-items:center;justify-content:space-between;padding:8px 12px;background:rgba(255,255,255,0.7);border:1px solid var(--line);border-radius:8px;cursor:pointer;font-size:12px;transition:all 0.15s ease;">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <svg class="i" style="width:16px;height:16px;stroke:#2563eb;fill:none;" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+              </svg>
+              <strong style="color:var(--tx);">${escapeHtml(f.name)}</strong>
+            </div>
+            <span style="font-size:11px;color:var(--muted);">${f.children ? f.children.length : 0} item(s)</span>
+          </div>
+        `).join('')}
+      </div>
+    `;
+
+    folderListEl.querySelectorAll('.modal-folder-item').forEach(el => {
+      el.onclick = () => {
+        const folderName = el.dataset.folder;
+        navPath = navPath ? `${navPath}/${folderName}` : folderName;
+        renderNav();
+      };
+    });
+  }
+
+  navUpBtn.onclick = () => {
+    if (!navPath) return;
+    const parts = navPath.split('/');
+    parts.pop();
+    navPath = parts.join('/');
+    renderNav();
+  };
+
+  selectThisBtn.onclick = () => {
+    selectedTargetFolder = navPath;
+    updateFolderDisplay();
+  };
+
+  resetFolderBtn.onclick = () => {
+    selectedTargetFolder = '';
+    updateFolderDisplay();
+  };
+
+  if (addFolderBtn) {
+    addFolderBtn.onclick = async () => {
+      const fno = clientSelect.value;
+      if (!fno) {
+        alert('Please select a client first before creating folders.');
+        return;
+      }
+      const newName = prompt('Enter new subfolder name:');
+      if (!newName || !newName.trim()) return;
+      try {
+        const parentPath = navPath || '';
+        await api(`/api/client-folders/${encodeURIComponent(fno)}/create-subfolder`, {
+          method: 'POST',
+          body: JSON.stringify({ parent_path: parentPath, subfolder_name: newName.trim(), storage_kind: storageSelect.value })
+        });
+        await loadTree(fno);
+      } catch (err) {
+        alert('Could not create folder: ' + err.message);
+      }
+    };
+  }
+
+  function updateFolderDisplay() {
+    if (selectedTargetFolder) {
+      selectedFolderLabel.textContent = '/' + selectedTargetFolder;
+      selectedFolderLabel.style.color = '#2563eb';
+      resetFolderBtn.style.display = 'inline-block';
+    } else {
+      selectedFolderLabel.textContent = '/ (Client Root)';
+      selectedFolderLabel.style.color = '#1e40af';
+      resetFolderBtn.style.display = 'none';
+    }
+  }
+
+  function renderSelectedFiles() {
+    if (!selectedFiles.length) {
+      filesContainer.style.display = 'none';
+      fileLabel.textContent = 'Choose Files from Computer';
+      if (options.updateBadge) options.updateBadge('Ready');
+      return;
+    }
+    filesContainer.style.display = 'block';
+    fileLabel.textContent = `${selectedFiles.length} file(s) selected`;
+    if (options.updateBadge) {
+      options.updateBadge(selectedFiles.length === 1 ? selectedFiles[0].name : `${selectedFiles.length} files`);
+    }
+
+    const allPortalChecked = selectedFiles.every(f => f.client_visibility === true);
+    const pdfFiles = selectedFiles.filter(f => f.is_pdf);
+    const selectedPdfs = selectedFiles.filter(f => f.is_pdf && f.pdf_selected);
+    const allPdfsSelected = pdfFiles.length > 0 && selectedPdfs.length === pdfFiles.length;
+
+    filesList.innerHTML = `
+      <!-- Toolbar -->
+      <div style="display:flex;align-items:center;justify-content:space-between;padding:6px 12px;background:rgba(238,242,255,0.8);border:1px solid rgba(199,210,254,0.6);border-radius:8px;font-size:12px;">
+        <label style="display:inline-flex;align-items:center;gap:6px;font-weight:700;color:#1e40af;cursor:${pdfFiles.length > 0 ? 'pointer' : 'not-allowed'};margin:0;">
+          <input type="checkbox" id="modal-master-pdf-check" ${allPdfsSelected ? 'checked' : ''} ${pdfFiles.length === 0 ? 'disabled' : ''} style="accent-color:#2563eb;">
+          <span>Select PDFs (${selectedPdfs.length}/${pdfFiles.length})</span>
+        </label>
+        <span style="font-size:11px;color:var(--muted);">${selectedFiles.length} document(s) staged</span>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;padding-right:2px;">
+        ${selectedFiles.map((file, idx) => {
+          const isPdf = file.is_pdf || file.name.toLowerCase().endsWith('.pdf');
+          const sizeStr = file.size ? `${(file.size / 1024).toFixed(1)} KB` : '';
+          const isPortal = file.client_visibility === true;
+
+          return `
+            <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 12px;background:rgba(255,255,255,0.85);border:1px solid var(--line);border-radius:8px;gap:10px;">
+              <div style="display:flex;align-items:center;gap:8px;overflow:hidden;flex:1;">
+                <input type="checkbox" class="modal-file-pdf-chk" data-idx="${idx}" ${file.pdf_selected ? 'checked' : ''} style="${isPdf ? 'cursor:pointer;accent-color:#2563eb;' : 'display:none;'}">
+                <svg class="i" style="width:20px;height:20px;stroke:#4f46e5;fill:none;flex-shrink:0;" viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                  <polyline points="14 2 14 8 20 8"></polyline>
+                </svg>
+                <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                  <strong style="font-size:12px;color:var(--tx);display:block;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(file.name)}</strong>
+                  <span style="font-size:10.5px;color:var(--muted);">${sizeStr || (file.source_local_path ? 'Local file' : 'Ready')}</span>
+                </div>
+              </div>
+
+              <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                <label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:600;color:var(--muted);cursor:pointer;" title="Share into Client Portal">
+                  <input type="checkbox" class="modal-portal-chk" data-idx="${idx}" ${isPortal ? 'checked' : ''} style="accent-color:#2563eb;">
+                  <span>Portal</span>
+                </label>
+                <button type="button" class="modal-remove-file-btn" data-idx="${idx}" title="Remove file" style="background:transparent;border:0;color:#ef4444;cursor:pointer;padding:2px 6px;border-radius:4px;display:inline-flex;align-items:center;justify-content:center;">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="18" y1="6" x2="6" y2="18"></line>
+                    <line x1="6" y1="6" x2="18" y2="18"></line>
+                  </svg>
+                </button>
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+
+    const masterChk = filesList.querySelector('#modal-master-pdf-check');
+    if (masterChk) {
+      masterChk.onchange = () => {
+        const val = masterChk.checked;
+        selectedFiles.forEach(f => { if (f.is_pdf) f.pdf_selected = val; });
+        renderSelectedFiles();
+      };
+    }
+
+    filesList.querySelectorAll('.modal-file-pdf-chk').forEach(chk => {
+      chk.onchange = () => {
+        const idx = Number(chk.dataset.idx);
+        if (selectedFiles[idx]) {
+          selectedFiles[idx].pdf_selected = chk.checked;
+          renderSelectedFiles();
+        }
+      };
+    });
+
+    filesList.querySelectorAll('.modal-portal-chk').forEach(chk => {
+      chk.onchange = () => {
+        const idx = Number(chk.dataset.idx);
+        if (selectedFiles[idx]) {
+          selectedFiles[idx].client_visibility = chk.checked;
+        }
+      };
+    });
+
+    filesList.querySelectorAll('.modal-remove-file-btn').forEach(btn => {
+      btn.onclick = () => {
+        const idx = Number(btn.dataset.idx);
+        selectedFiles.splice(idx, 1);
+        renderSelectedFiles();
+      };
+    });
+  }
+
+  async function addIncomingFiles(newFiles) {
+    if (!newFiles || !newFiles.length) return;
+    for (const f of newFiles) {
+      const isPdf = Boolean(f.is_pdf || (f.name || f.filename || '').toLowerCase().endsWith('.pdf'));
+      selectedFiles.push({
+        staged_file_id: f.staged_file_id || null,
+        name: f.name || f.filename || 'document.pdf',
+        size: f.size || (f.fileObj ? f.fileObj.size : 0),
+        fileObj: f.fileObj || (f instanceof File ? f : null),
+        base64: f.base64 || f.file_base64 || '',
+        client_visibility: Boolean(f.client_visibility),
+        is_pdf: isPdf,
+        pdf_selected: false,
+        source_local_path: f.source_local_path || f.localPath || '',
+        source_url: f.source_url || f.url || ''
+      });
+    }
+    renderSelectedFiles();
+  }
+  window._modalSaveAddIncomingFiles = addIncomingFiles;
+
+  // Handle incoming options
+  if (options.stagedFile) {
+    addIncomingFiles([options.stagedFile]);
+  } else if (options.filePath || options.fileName) {
+    addIncomingFiles([{
+      name: options.fileName || (options.filePath ? options.filePath.split(/[\\/]/).pop() : 'document.pdf'),
+      source_local_path: options.filePath || '',
+      is_pdf: (options.fileName || options.filePath || '').toLowerCase().endsWith('.pdf')
+    }]);
+  } else if (window.saveStaging && window.saveStaging.getFiles().length > 0) {
+    addIncomingFiles(window.saveStaging.getFiles());
+  }
+
+  if (options.clientFileNo) {
+    clientSelect.value = options.clientFileNo;
+    await loadTree(options.clientFileNo);
+  }
+
+  dropzone.onclick = () => fileInput.click();
+  dropzone.ondragover = e => {
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    dropzone.style.background = 'rgba(238, 242, 255, 0.9)';
+    dropzone.style.borderColor = '#4f46e5';
+  };
+  dropzone.ondragleave = () => {
+    dropzone.style.background = 'rgba(255, 255, 255, 0.7)';
+    dropzone.style.borderColor = 'var(--line)';
+  };
+  dropzone.ondrop = e => {
+    e.preventDefault();
+    dropzone.style.background = 'rgba(255, 255, 255, 0.7)';
+    dropzone.style.borderColor = 'var(--line)';
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      addIncomingFiles(Array.from(e.dataTransfer.files));
+    }
+  };
+  fileInput.onchange = () => {
+    if (fileInput.files && fileInput.files.length > 0) {
+      addIncomingFiles(Array.from(fileInput.files));
+    }
+  };
+
+  // Save execution
+  saveBtn.onclick = async () => {
+    if (!clientSelect.value) {
+      result.innerHTML = `<div class="notice" style="background:#fef2f2;border-color:#fecaca;color:#991b1b;padding:8px 12px;border-radius:8px;font-size:12px;margin-top:6px;">Please select a client from the dropdown first.</div>`;
+      clientSelect.focus();
+      return;
+    }
+    if (!selectedFiles.length) {
+      result.innerHTML = `<div class="notice" style="background:#fef2f2;border-color:#fecaca;color:#991b1b;padding:8px 12px;border-radius:8px;font-size:12px;margin-top:6px;">Please select or drop at least one document to save.</div>`;
+      return;
+    }
+
+    const totalFiles = selectedFiles.length;
+    saveBtn.disabled = true;
+    saveBtn.innerHTML = `
+      <span class="vs-spinner" style="width:14px;height:14px;display:inline-block;border:2px solid #fff;border-top-color:transparent;border-radius:50%;animation:vsSpin 0.8s linear infinite;margin-right:6px;vertical-align:middle;"></span>
+      Saving to Client Folder...
+    `;
+
+    try {
+      const docCategory = mfield('modal-doc-category') ? mfield('modal-doc-category').value : 'General';
+      const docPeriod = mfield('modal-doc-period') ? mfield('modal-doc-period').value.trim() : '';
+      const docTags = mfield('modal-doc-tags') ? mfield('modal-doc-tags').value.trim() : '';
+      const saveLocal = mfield('modal-save-local') ? mfield('modal-save-local').checked : true;
+      const saveDrive = mfield('modal-save-drive') ? mfield('modal-save-drive').checked : true;
+      const practive = mfield('modal-practive') ? mfield('modal-practive').checked : false;
+
+      const preparedFiles = await Promise.all(selectedFiles.map(async (file) => {
+        let b64 = file.base64;
+        if (!b64 && !file.staged_file_id && !file.source_local_path && file.fileObj) {
+          b64 = await fileToBase64(file.fileObj);
+        }
+        return {
+          document_name: file.name,
+          file_base64: b64,
+          staged_file_id: file.staged_file_id || undefined,
+          source_local_path: file.source_local_path || file.localPath || '',
+          source_url: file.source_url || file.url || '',
+          client_visibility: Boolean(file.client_visibility),
+          category: docCategory,
+          tags: docTags
+        };
+      }));
+
+      const payload = {
+        client_file_no: clientSelect.value,
+        service: docCategory,
+        period: docPeriod,
+        target_folder: selectedTargetFolder || '',
+        relative_path: selectedTargetFolder || '',
+        save_local: saveLocal,
+        save_drive: saveDrive,
+        client_visibility: preparedFiles.some(f => f.client_visibility),
+        upload_practive: practive,
+        files: preparedFiles
+      };
+
+      if (totalFiles > 1) {
+        await api('/api/files/bulk-save', { method: 'POST', body: JSON.stringify(payload) });
+      } else {
+        const singleFile = preparedFiles[0];
+        const singlePayload = {
+          client_file_no: clientSelect.value,
+          service: docCategory,
+          period: docPeriod,
+          document_name: singleFile.document_name,
+          file_base64: singleFile.file_base64,
+          staged_file_id: singleFile.staged_file_id,
+          source_local_path: singleFile.source_local_path,
+          source_url: singleFile.source_url,
+          save_local: saveLocal,
+          save_drive: saveDrive,
+          client_visibility: singleFile.client_visibility,
+          upload_practive: practive,
+          target_folder: selectedTargetFolder || '',
+          relative_path: selectedTargetFolder || '',
+          tags: docTags
+        };
+        await api('/api/save-document', { method: 'POST', body: JSON.stringify(singlePayload) });
+      }
+
+      if (window.saveStaging) {
+        window.saveStaging.clearSession().catch(() => {});
+      }
+
+      if (typeof options.onSaved === 'function') {
+        await options.onSaved(totalFiles);
+      }
+    } catch (err) {
+      saveBtn.disabled = false;
+      saveBtn.innerHTML = `
+        <svg class="i" style="width:16px;height:16px;stroke:currentColor;fill:none;" viewBox="0 0 24 24" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
+          <polyline points="17 21 17 13 7 13 7 21"></polyline>
+          <polyline points="7 3 7 8 15 8"></polyline>
+        </svg>
+        Save to Client Folder
+      `;
+      result.innerHTML = `<div class="notice" style="background:#fef2f2;border-color:#fecaca;color:#991b1b;padding:8px 12px;border-radius:8px;font-size:12px;margin-top:6px;">Save failed: ${escapeHtml(err.message)}</div>`;
+    }
+  };
+}
+
+async function drive(targetEl = content) {
   const status = await api('/api/google/status');
-  content.innerHTML = `
+  targetEl.innerHTML = `
     <div class="glass card">
       <div style="display:flex;align-items:center;gap:14px;margin-bottom:8px;">
         <svg class="i" style="width:32px;height:32px;color:var(--tx);" aria-hidden="true"><use href="#drive"/></svg>
@@ -7556,7 +8287,20 @@ async function drive() {
         </div>
       </div>
       <div class="grid" style="margin-top:20px;">
-        <div><label>Google OAuth credentials JSON</label><input id="google-credentials" type="file" accept="application/json,.json"><p class="muted" style="margin-top:4px;">Redirect URI:<br><code>${status.redirect_uri}</code></p></div>
+        <div>
+          <label>Google OAuth credentials JSON</label>
+          <input id="google-credentials" type="file" accept="application/json,.json">
+          <div class="muted" style="margin-top:6px;">
+            <span>Redirect URI:</span>
+            <div class="vs-copy-row">
+              <code id="google-redirect-uri">${escapeHtml(status.redirect_uri || '')}</code>
+              <button type="button" class="vs-copy-btn" id="copy-redirect-uri" title="Copy Redirect URI" aria-label="Copy Redirect URI">
+                <svg class="i" aria-hidden="true"><use href="#copy"/></svg>
+                <span class="vs-copy-label">Copy</span>
+              </button>
+            </div>
+          </div>
+        </div>
         <div>
           <label>Connection status</label>
           <div style="margin-top:6px;display:flex;align-items:center;gap:8px;">
@@ -7590,6 +8334,48 @@ async function drive() {
     </div>
   `;
   const field = id => document.getElementById(id), result = field('result');
+  const copyBtn = field('copy-redirect-uri');
+  if (copyBtn) {
+    copyBtn.onclick = async () => {
+      const uri = status.redirect_uri || '';
+      if (!uri) return;
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(uri);
+        } else {
+          throw new Error('Clipboard API unavailable');
+        }
+      } catch (_) {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = uri;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          const ok = document.execCommand('copy');
+          document.body.removeChild(ta);
+          if (!ok) throw new Error('execCommand copy failed');
+        } catch (err) {
+          if (typeof showNativeToast === 'function') {
+            showNativeToast('Could not copy Redirect URI', 'error');
+          }
+          return;
+        }
+      }
+      const label = copyBtn.querySelector('.vs-copy-label');
+      copyBtn.classList.add('copied');
+      if (label) label.textContent = 'Copied!';
+      if (typeof showNativeToast === 'function') {
+        showNativeToast('Redirect URI copied!', 'success');
+      }
+      setTimeout(() => {
+        copyBtn.classList.remove('copied');
+        if (label) label.textContent = 'Copy';
+      }, 1800);
+    };
+  }
   field('save-drive-mode').onclick = async () => {
     try {
       const mode = field('drive-usage-mode').value;
@@ -7620,15 +8406,51 @@ async function drive() {
   field('connect-google').onclick = async () => {
     try {
       const r = await api('/api/google/connect', { method: 'POST', body: '{}' });
-      window.open(r.authorization_url, '_blank');
-      result.innerHTML = message('Google authorization opened in a new tab. Complete sign-in, and this page will update automatically.');
+      if (window.TauriBridge && typeof window.TauriBridge.openPath === 'function') {
+        try {
+          await window.TauriBridge.openPath(r.authorization_url);
+        } catch (_) {
+          window.open(r.authorization_url, '_blank');
+        }
+      } else {
+        window.open(r.authorization_url, '_blank');
+      }
+      result.innerHTML = message('Google authorization opened in your browser. Complete sign-in, and this page will update automatically.');
+
+      let pollTimer = null;
+      let attempts = 0;
+      const maxAttempts = 80; // 120s at 1.5s interval
+
+      const cleanup = () => {
+        window.removeEventListener('message', onMsg);
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+      };
+
       const onMsg = async (ev) => {
         if (ev.data && ev.data.type === 'GOOGLE_DRIVE_CONNECTED') {
-          window.removeEventListener('message', onMsg);
-          await drive();
+          cleanup();
+          await drive(targetEl);
         }
       };
       window.addEventListener('message', onMsg);
+
+      pollTimer = setInterval(async () => {
+        attempts++;
+        if (!document.body.contains(targetEl) || !field('connect-google') || attempts > maxAttempts) {
+          cleanup();
+          return;
+        }
+        try {
+          const st = await api('/api/google/status');
+          if (st && st.connected) {
+            cleanup();
+            await drive(targetEl);
+          }
+        } catch (_) {}
+      }, 1500);
     } catch (e) { result.innerHTML = message(e.message, true); }
   };
   field('create-portals').onclick = async () => {
@@ -7653,7 +8475,7 @@ async function drive() {
   };
 
   if (window.GlassUI && window.GlassUI.enhanceAllSelects) {
-    window.GlassUI.enhanceAllSelects(content);
+    window.GlassUI.enhanceAllSelects(targetEl);
   }
 }
 
@@ -8501,7 +9323,13 @@ function attachDashboardEvents() {
     else navigateTo('clients');
   });
 
-  document.querySelector('#dash-quick-save-file')?.addEventListener('click', () => navigateTo('save'));
+  document.querySelector('#dash-quick-save-file')?.addEventListener('click', () => {
+    if (typeof window.openSavePopup === 'function') {
+      window.openSavePopup();
+    } else {
+      navigateTo('save');
+    }
+  });
   document.querySelector('#dash-quick-pair-pin')?.addEventListener('click', () => navigateTo('users'));
   document.querySelector('#card-stat-clients')?.addEventListener('click', () => navigateTo('clients'));
   document.querySelector('#card-stat-folders')?.addEventListener('click', () => navigateTo('folders'));
@@ -8882,14 +9710,14 @@ async function loadDashboardActivity() {
    Backup & Restore Page UI
    ========================================================================== */
 
-async function backupPage() {
+async function backupPage(targetEl = content) {
   try {
     settings = await api('/api/settings');
   } catch (_) {}
 
   const backupDir = settings.backup_dir || 'D:\\AntiGravity Automation\\VS Desktop App\\data\\backups';
 
-  content.innerHTML = `
+  targetEl.innerHTML = `
     <!-- Top Banner -->
     <div class="banner">
       <svg class="i"><use href="#backup"/></svg>
@@ -9037,7 +9865,7 @@ function attachBackupEvents() {
   document.querySelector('#btn-refresh-backups')?.addEventListener('click', loadBackupHistory);
 
   if (window.GlassUI && window.GlassUI.enhanceAllSelects) {
-    window.GlassUI.enhanceAllSelects(content);
+    window.GlassUI.enhanceAllSelects(targetEl);
   }
 }
 
@@ -9128,6 +9956,58 @@ async function loadBackupHistory() {
   }
 }
 
+async function settingsPage(activeSubTab = settingsSubTab) {
+  const perms = currentUser?.permissions || {};
+  const isHost = !currentUser || currentUser.role === 'host';
+  const subTabs = [
+    { id: 'drive', label: 'Drive Sharing', icon: 'drive', allowed: isHost || perms.can_access_drive !== false },
+    { id: 'backup', label: 'Backup & Restore', icon: 'backup', allowed: isHost || perms.can_access_backup !== false },
+    { id: 'setup', label: 'Setup', icon: 'setup', allowed: isHost || perms.can_access_setup !== false }
+  ].filter(t => t.allowed);
+
+  if (!subTabs.length) {
+    content.innerHTML = message('You do not have permission to access Settings.', true);
+    return;
+  }
+
+  if (!subTabs.some(t => t.id === activeSubTab)) {
+    activeSubTab = subTabs[0].id;
+  }
+  settingsSubTab = activeSubTab;
+
+  content.innerHTML = `
+    <div class="vs-settings-tabs" role="tablist" aria-label="Settings sections">
+      ${subTabs.map(t => `
+        <button type="button" role="tab" class="vs-settings-tab${t.id === activeSubTab ? ' active' : ''}" data-subtab="${t.id}" aria-selected="${t.id === activeSubTab ? 'true' : 'false'}">
+          <svg class="i" aria-hidden="true"><use href="#${t.icon}"/></svg>
+          <span>${t.label}</span>
+        </button>
+      `).join('')}
+    </div>
+    <div id="settings-tab-body"></div>
+  `;
+
+  const bodyEl = document.getElementById('settings-tab-body');
+  const renderSubTab = async (tabId) => {
+    if (!bodyEl) return;
+    settingsSubTab = tabId;
+    content.querySelectorAll('.vs-settings-tab').forEach(btn => {
+      const isAct = btn.dataset.subtab === tabId;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
+    });
+    if (tabId === 'drive') await drive(bodyEl);
+    else if (tabId === 'backup') await backupPage(bodyEl);
+    else setup(bodyEl);
+  };
+
+  content.querySelectorAll('.vs-settings-tab').forEach(btn => {
+    btn.onclick = () => renderSubTab(btn.dataset.subtab);
+  });
+
+  await renderSubTab(activeSubTab);
+}
+
 async function render() {
   if (current === 'vs-ai' || current === 'ai') {
     document.body.classList.add('page-vs-ai-active');
@@ -9135,12 +10015,13 @@ async function render() {
     document.body.classList.remove('page-vs-ai-active');
   }
   if (current === 'dashboard') await dashboard();
-  else if (current === 'setup') setup();
+  else if (current === 'settings') await settingsPage(settingsSubTab);
+  else if (current === 'setup') await settingsPage('setup');
   else if (current === 'clients') clientsPage();
   else if (current === 'folders') folders();
-  else if (current === 'drive') await drive();
+  else if (current === 'drive') await settingsPage('drive');
   else if (current === 'save') save();
-  else if (current === 'backup') await backupPage();
+  else if (current === 'backup') await settingsPage('backup');
   else if (current === 'users') await usersPage();
   else if (current === 'pdf-studio' || current === 'studio') {
     const fn = window.pdfStudioPage || (typeof pdfStudioPage === 'function' ? pdfStudioPage : null);
@@ -9184,14 +10065,12 @@ function applyHashRoute() {
   } else if (hash === 'folders') {
     current = 'folders';
     nav();
-  } else if (hash === 'drive') {
-    current = 'drive';
+  } else if (hash === 'settings') {
+    current = 'settings';
     nav();
-  } else if (hash === 'backup') {
-    current = 'backup';
-    nav();
-  } else if (hash === 'setup') {
-    current = 'setup';
+  } else if (hash === 'drive' || hash === 'backup' || hash === 'setup') {
+    settingsSubTab = hash;
+    current = 'settings';
     nav();
   } else if (hash === 'activity') {
     current = 'activity';
@@ -9254,7 +10133,9 @@ load().then(async () => {
       } else if (typeof nav === 'function') {
         nav();
       }
-      if (typeof window.openPdfFilePathInStudio === 'function') {
+      if (typeof window.openInVsPdf === 'function') {
+        await window.openInVsPdf(launchPdf);
+      } else if (typeof window.openPdfFilePathInStudio === 'function') {
         await window.openPdfFilePathInStudio(launchPdf);
       }
     }
@@ -9277,7 +10158,9 @@ window.addEventListener('pywebviewready', async () => {
         } else if (typeof nav === 'function') {
           nav();
         }
-        if (typeof window.openPdfFilePathInStudio === 'function') {
+        if (typeof window.openInVsPdf === 'function') {
+          await window.openInVsPdf(launchPdf);
+        } else if (typeof window.openPdfFilePathInStudio === 'function') {
           await window.openPdfFilePathInStudio(launchPdf);
         }
       }
@@ -9311,6 +10194,22 @@ async function pollIncomingStaging() {
       }
     } catch (_) {}
 
+    // 1b. Check for save popup trigger requests (external app or API trigger)
+    try {
+      const popupRes = await api('/api/save-popup/pending', { timeout: 1000 });
+      if (popupRes && popupRes.ok && popupRes.has_popup && popupRes.popup) {
+        const p = popupRes.popup;
+        if (typeof window.openSavePopup === 'function') {
+          window.openSavePopup({
+            filePath: p.file_path,
+            fileName: p.file_name,
+            clientFileNo: p.client_file_no,
+            stagedFile: p.staged_file
+          });
+        }
+      }
+    } catch (_) {}
+
     // 2. Poll incoming staging files
     const stageRes = await api('/api/staging/incoming?drain=1', { timeout: 1500 });
     const hasFiles = stageRes && stageRes.ok && (
@@ -9334,5 +10233,34 @@ async function pollIncomingStaging() {
 }
 setInterval(pollIncomingStaging, 5000);
 window.addEventListener('focus', pollIncomingStaging);
+
+// Dedicated fast poller for save-popup triggers from external processes
+setInterval(async () => {
+  if (document.getElementById('vs-save-modal-overlay')) return;
+  try {
+    const res = await api('/api/save-popup/pending', { timeout: 800 });
+    if (res && res.ok && res.has_popup && res.popup) {
+      if (typeof window.openSavePopup === 'function') {
+        window.openSavePopup({
+          filePath: res.popup.file_path,
+          fileName: res.popup.file_name,
+          clientFileNo: res.popup.client_file_no,
+          stagedFile: res.popup.staged_file
+        });
+      }
+    }
+  } catch (_) {}
+}, 1200);
+
+// Drain any queued save popup requests from tauri-bridge
+if (window._pendingSavePopupRequest) {
+  const req = window._pendingSavePopupRequest;
+  window._pendingSavePopupRequest = null;
+  setTimeout(() => {
+    if (typeof window.openSavePopup === 'function') {
+      window.openSavePopup(req);
+    }
+  }, 150);
+}
 
 
